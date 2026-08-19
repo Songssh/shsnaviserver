@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Qwen3-TTS Settings · SHSNavi Server</title>
+    <link rel="stylesheet" href="/static/models.css">
+    <link rel="stylesheet" href="/static/tts-settings.css">
+    <script src="/static/tts-settings.js" defer></script>
+  </head>
+  <body>
+    <div class="models-shell tts-settings-shell">
+      <header class="models-header">
+        <div class="models-brand">
+          <a class="home-link" href="/" aria-label="Back to Dashboard">←</a>
+          <div>
+            <p class="kicker">QWEN3-TTS RUNTIME</p>
+            <h1>SHSNavi TTS Settings</h1>
+          </div>
+        </div>
+        <div class="header-actions">
+          <a class="section-link" href="/models">Models</a>
+          <a class="section-link" href="/voices">Voices</a>
+          <a class="section-link" href="/debug#voice">TTS Pipeline</a>
+          <span id="settings-state" class="registry-state"><span></span>CONNECTING</span>
+        </div>
+      </header>
+
+      <main>
+        <section class="intro" aria-labelledby="settings-title">
+          <div>
+            <p class="section-label">QWEN3-TTS SETTINGS</p>
+            <h2 id="settings-title">Model and voice clone mode</h2>
+            <p class="intro-copy">Choose the lazy-loaded Qwen Base model and cloning method used by navigation and direct tests. Opening this page never loads a model.</p>
+          </div>
+          <a class="settings-link" href="/models">Install models →</a>
+        </section>
+
+        <p id="settings-feedback" class="registry-feedback" role="status" aria-live="polite">Loading TTS runtime settings…</p>
+
+        <div class="settings-grid">
+          <form id="settings-form" class="settings-panel">
+            <section aria-labelledby="model-heading">
+              <div class="settings-section-heading">
+                <div><p class="section-label">MODEL</p><h2 id="model-heading">Qwen3-TTS Base</h2></div>
+                <a href="/models">Manage models</a>
+              </div>
+              <div id="model-options" class="choice-list"></div>
+            </section>
+
+            <section aria-labelledby="clone-heading">
+              <div class="settings-section-heading">
+                <div><p class="section-label">VOICE CLONE MODE</p><h2 id="clone-heading">Reference conditioning</h2></div>
+              </div>
+              <div class="choice-list">
+                <label class="choice-card">
+                  <input type="radio" name="voice-clone-mode" value="audio_text">
+                  <span><strong>Reference Audio + Text</strong><small>Use reference audio and its transcript for ICL voice cloning.</small></span>
+                </label>
+                <label class="choice-card">
+                  <input type="radio" name="voice-clone-mode" value="audio_only">
+                  <span><strong>Reference Audio Only</strong><small>Use only the speaker embedding; profile transcript is ignored.</small></span>
+                </label>
+              </div>
+            </section>
+
+            <div class="settings-actions">
+              <button id="apply-settings" class="action-button primary-action" type="submit">Apply Settings</button>
+              <p id="apply-feedback" role="status" aria-live="polite"></p>
+            </div>
+          </form>
+
+          <aside class="settings-panel runtime-panel" aria-labelledby="runtime-heading">
+            <div class="settings-section-heading">
+              <div><p class="section-label">RUNTIME</p><h2 id="runtime-heading">Current lifecycle</h2></div>
+              <span id="runtime-state" class="runtime-badge">UNKNOWN</span>
+            </div>
+            <dl class="runtime-facts">
+              <div><dt>Selected Model</dt><dd id="selected-model">—</dd></div>
+              <div><dt>Loaded Model</dt><dd id="loaded-model">—</dd></div>
+              <div><dt>Clone Mode</dt><dd id="runtime-clone-mode">—</dd></div>
+              <div><dt>Device</dt><dd id="runtime-device">—</dd></div>
+              <div><dt>Switch Pending</dt><dd id="switch-pending">—</dd></div>
+            </dl>
+            <p id="runtime-error" class="model-error" hidden></p>
+            <p class="runtime-note">Model weights are loaded only by the next synthesis request. Model changes unload the old runtime at the next safe point.</p>
+          </aside>
+        </div>
+
+        <section class="settings-panel voice-summary-panel" aria-labelledby="profiles-heading">
+          <div class="settings-section-heading">
+            <div><p class="section-label">VOICE PROFILES</p><h2 id="profiles-heading">Clone references</h2></div>
+            <a href="/voices">Manage voices</a>
+          </div>
+          <div id="voice-summary" class="voice-summary"></div>
+        </section>
+
+        <section class="settings-panel test-panel" aria-labelledby="test-heading">
+          <div class="settings-section-heading">
+            <div><p class="section-label">TEST TTS</p><h2 id="test-heading">Generate with current settings</h2></div>
+            <span class="test-note">Direct Qwen inference · no navigation event</span>
+          </div>
+          <form id="test-form" class="test-form">
+            <label>Voice Profile<select id="test-voice" required></select></label>
+            <label>Text<textarea id="test-text" rows="3" maxlength="1000" required>안전 운전에 주의해 주세요.</textarea></label>
+            <button id="generate-test" class="action-button primary-action" type="submit">Generate Test</button>
+          </form>
+          <p id="test-feedback" class="test-feedback" role="status" aria-live="polite"></p>
+          <section id="test-result" class="test-result" aria-labelledby="result-heading" hidden>
+            <div class="settings-section-heading result-heading">
+              <div><p class="section-label">TEST RESULT</p><h2 id="result-heading">Generated audio</h2></div>
+              <span id="result-audio-status" class="runtime-badge ready">AVAILABLE</span>
+            </div>
+            <dl id="result-facts" class="result-facts"></dl>
+            <p id="result-text" class="result-text"></p>
+            <audio id="result-audio" controls preload="none"></audio>
+            <div class="result-actions">
+              <a id="open-result" class="action-button" target="_blank" rel="noopener">Open WAV</a>
+              <a id="download-result" class="action-button">Download</a>
+            </div>
+            <p id="result-expired" class="model-error" hidden>Temporary audio is no longer available.</p>
+          </section>
+        </section>
+      </main>
+    </div>
+    <noscript>This page requires JavaScript to manage TTS runtime settings.</noscript>
+  </body>
+</html>

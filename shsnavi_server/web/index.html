@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>SHSNavi Vehicle Server</title>
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/dashboard.js" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">VEHICLE COMMUNICATION</p>
+          <h1>SHSNavi Server</h1>
+        </div>
+        <div class="header-status">
+          <a class="header-link" href="/models">Models</a>
+          <a class="header-link" href="/voices">Voices</a>
+          <a class="header-link" href="/tts/settings">TTS Settings</a>
+          <span id="live-indicator" class="live-indicator offline"></span>
+          <span id="live-label">Connecting</span>
+        </div>
+      </header>
+
+      <main>
+        <section class="dashboard-grid">
+          <div class="side-stack">
+            <article class="panel server-panel">
+              <div class="panel-heading">
+                <div>
+                  <p class="section-label">SERVER</p>
+                  <h2>Mini PC Backend</h2>
+                </div>
+                <span class="status-pill online"><span></span>ONLINE</span>
+              </div>
+              <dl class="metric-list">
+                <div><dt>Uptime</dt><dd id="server-uptime">&mdash;</dd></div>
+                <div><dt>Current time</dt><dd id="server-time">&mdash;</dd></div>
+                <div><dt>Version</dt><dd id="server-version">&mdash;</dd></div>
+                <div><dt>Protocol</dt><dd id="protocol-version">&mdash;</dd></div>
+                <div><dt>Messages received</dt><dd id="server-message-count">0</dd></div>
+              </dl>
+            </article>
+
+            <article class="panel capture-panel">
+              <div class="panel-heading capture-heading">
+                <div>
+                  <p class="section-label">CAPTURE</p>
+                  <h2>Telemetry Recording</h2>
+                </div>
+                <span id="capture-status" class="status-pill idle"><span></span>IDLE</span>
+              </div>
+              <dl class="metric-list compact-list">
+                <div><dt>Started</dt><dd id="capture-started">&mdash;</dd></div>
+                <div><dt>Events</dt><dd id="capture-events">0</dd></div>
+                <div><dt>Size</dt><dd id="capture-size">0 B</dd></div>
+              </dl>
+              <div class="capture-actions">
+                <button id="capture-start-button" class="capture-button start" type="button">Start Capture</button>
+                <button id="capture-stop-button" class="capture-button stop" type="button" disabled>Stop Capture</button>
+              </div>
+              <p id="capture-feedback" class="capture-feedback" role="status" aria-live="polite"></p>
+            </article>
+          </div>
+
+          <article class="panel android-panel">
+            <div class="panel-heading">
+              <div>
+                <p class="section-label">ANDROID</p>
+                <h2>SHSNavi Client</h2>
+              </div>
+              <span id="android-status" class="status-pill disconnected"><span></span>DISCONNECTED</span>
+            </div>
+
+            <div class="connection-health-grid">
+              <div><span>SOCKET</span><strong id="socket-state" class="state-disconnected">DISCONNECTED</strong></div>
+              <div><span>HEALTH</span><strong id="health-state" class="state-disconnected">DISCONNECTED</strong></div>
+            </div>
+
+            <div class="device-hero">
+              <div class="device-icon" aria-hidden="true"><span></span></div>
+              <div>
+                <strong id="device-name">No device connected</strong>
+                <small>Android telemetry source</small>
+              </div>
+            </div>
+
+            <dl class="metric-list two-column">
+              <div><dt>Manufacturer</dt><dd id="device-manufacturer">&mdash;</dd></div>
+              <div><dt>Model</dt><dd id="device-model">&mdash;</dd></div>
+              <div><dt>Android</dt><dd id="android-version">&mdash;</dd></div>
+              <div><dt>SHSNavi</dt><dd id="app-version">&mdash;</dd></div>
+              <div><dt>Remote IP</dt><dd id="remote-ip">&mdash;</dd></div>
+              <div><dt>Messages</dt><dd id="android-message-count">0</dd></div>
+              <div><dt>Connected</dt><dd id="connected-time">&mdash;</dd></div>
+              <div><dt>Last message</dt><dd id="last-message">&mdash;</dd></div>
+              <div><dt>Last heartbeat</dt><dd id="last-heartbeat">&mdash;</dd></div>
+            </dl>
+            <div class="session-line">
+              <span>SESSION</span><code id="session-id">&mdash;</code>
+            </div>
+            <div class="capabilities-block">
+              <span>CAPABILITIES</span>
+              <div id="capabilities-list" class="capability-list">
+                <em>Not reported</em>
+              </div>
+            </div>
+            <div id="heartbeat-health" class="heartbeat-health disconnected">
+              <span class="pulse-ring"></span>
+              <span id="heartbeat-health-label">Waiting for Android connection</span>
+            </div>
+          </article>
+        </section>
+
+        <section class="panel camera-panel">
+          <div class="panel-heading camera-heading">
+            <div>
+              <p class="section-label">CAMERA</p>
+              <h2>PC Camera &amp; Live Preview</h2>
+            </div>
+            <span id="camera-status" class="status-pill idle"><span></span>STOPPED</span>
+          </div>
+
+          <div class="camera-layout">
+            <div class="camera-controls">
+              <label class="camera-device-label" for="camera-device">Camera Device</label>
+              <select id="camera-device" class="camera-device-select" disabled>
+                <option value="">Loading camera devices...</option>
+              </select>
+              <p id="camera-empty" class="camera-empty" hidden>No camera devices detected</p>
+
+              <div class="camera-actions">
+                <button id="camera-refresh-button" class="capture-button" type="button">Refresh Devices</button>
+                <button id="camera-start-button" class="capture-button start" type="button" disabled>Start / Open</button>
+                <button id="camera-stop-button" class="capture-button stop" type="button" disabled>Stop</button>
+              </div>
+
+              <dl class="metric-list camera-metrics">
+                <div><dt>Device name</dt><dd id="camera-device-name">&mdash;</dd></div>
+                <div><dt>Resolution</dt><dd id="camera-resolution">&mdash;</dd></div>
+                <div><dt>FPS (actual / reported)</dt><dd id="camera-fps">&mdash;</dd></div>
+                <div><dt>Last frame age</dt><dd id="camera-frame-age">&mdash;</dd></div>
+              </dl>
+              <p id="camera-feedback" class="camera-feedback" role="status" aria-live="polite"></p>
+              <p id="camera-error" class="camera-error" role="alert"></p>
+            </div>
+
+            <div id="camera-preview-shell" class="camera-preview-shell">
+              <img id="camera-preview" alt="Live PC camera preview" hidden>
+              <div id="camera-preview-placeholder" class="camera-preview-placeholder">
+                <span class="camera-placeholder-icon" aria-hidden="true"></span>
+                <strong>Camera preview stopped</strong>
+                <small>Select a device and open the camera to start preview.</small>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel dashboard-navigation-panel">
+          <div class="panel-heading">
+            <div><p class="section-label">NAVIGATION</p><h2>Server Snapshot</h2></div>
+            <a class="primary-link" href="/debug#state">Open Protocol Console <span>&rarr;</span></a>
+          </div>
+          <div class="dashboard-navigation-grid">
+            <div><span>MODE</span><strong id="dashboard-navigation-mode">&mdash;</strong></div>
+            <div><span>GUIDANCE</span><strong id="dashboard-navigation-guidance">&mdash;</strong></div>
+            <div><span>DESTINATION</span><strong id="dashboard-navigation-destination">&mdash;</strong></div>
+            <div><span>ROUTE</span><strong id="dashboard-navigation-route">&mdash;</strong></div>
+            <div><span>LOCATION UPDATED</span><strong id="dashboard-location-updated">&mdash;</strong></div>
+          </div>
+        </section>
+
+        <section class="panel activity-panel">
+          <div class="panel-heading">
+            <div>
+              <p class="section-label">LIVE FEED</p>
+              <h2>Recent Activity</h2>
+            </div>
+            <div class="panel-links">
+              <a class="primary-link" href="/debug#command">Open Debug Console <span>&rarr;</span></a>
+              <a class="primary-link secondary" href="/debug#logs">Inspect Logs <span>&rarr;</span></a>
+            </div>
+          </div>
+          <div id="recent-activity" class="activity-list" aria-live="polite">
+            <p class="empty-state">Waiting for Android activity...</p>
+          </div>
+        </section>
+      </main>
+
+      <footer>Local development server &middot; Do not expose directly to the internet</footer>
+    </div>
+  </body>
+</html>

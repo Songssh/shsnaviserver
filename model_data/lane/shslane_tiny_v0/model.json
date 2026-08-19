@@ -1,0 +1,9 @@
+{
+  "id": "shslane_tiny_v0",
+  "name": "SHSLane-Tiny v0",
+  "type": "lane",
+  "version": "v0",
+  "runtime": "torchscript",
+  "entrypoint": "shslane_tiny_v0.pt",
+  "description": "SHSNavi CPU-targeted binary lane segmentation model."
+}

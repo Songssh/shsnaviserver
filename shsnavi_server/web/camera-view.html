@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#000000">
+    <title>SHSNavi Camera</title>
+    <link rel="stylesheet" href="/static/camera-view.css">
+    <script src="/static/camera-view.js" defer></script>
+  </head>
+  <body>
+    <main class="camera-view">
+      <img
+        id="camera-preview"
+        data-stream-src="/api/camera/stream"
+        data-lane-stream-src="/api/perception/lane/stream"
+        alt="Vehicle camera live preview"
+        hidden
+      >
+      <div id="camera-state" class="camera-state" role="status" aria-live="polite">
+        <div class="camera-state-card">
+          <span id="camera-state-spinner" class="camera-state-spinner" aria-hidden="true"></span>
+          <strong id="camera-state-label">Connecting...</strong>
+          <small id="camera-state-detail"></small>
+        </div>
+      </div>
+      <div id="camera-controls" class="camera-controls">
+        <div class="camera-toolbar">
+          <div id="camera-info" class="camera-telemetry" aria-label="Active camera settings">
+            <span id="camera-active-resolution">— × —</span>
+            <span id="camera-active-fps">— FPS</span>
+            <small id="camera-measured-fps">Capture — FPS</small>
+          </div>
+          <button
+            id="camera-settings-toggle"
+            class="camera-settings-toggle"
+            type="button"
+            aria-label="Camera settings"
+            aria-expanded="false"
+            aria-controls="camera-settings-panel"
+            title="Camera settings"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <circle cx="12" cy="12" r="6.5"></circle>
+              <circle cx="12" cy="12" r="2.5"></circle>
+              <path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.28 5.28 7.4 7.4M16.6 16.6l2.12 2.12M18.72 5.28 16.6 7.4M7.4 16.6l-2.12 2.12"></path>
+            </svg>
+          </button>
+        </div>
+
+        <section id="camera-settings-panel" class="camera-settings-panel" hidden>
+          <div class="settings-heading">
+            <div>
+              <strong>Camera settings</strong>
+              <small>Applied to the PC camera</small>
+            </div>
+            <button id="camera-settings-close" class="icon-button" type="button" aria-label="Close settings">×</button>
+          </div>
+
+          <form id="camera-settings-form">
+            <div class="settings-section-title">Camera</div>
+            <label for="camera-resolution-preset">Resolution</label>
+            <select id="camera-resolution-preset">
+              <option value="640x480">640 × 480</option>
+              <option value="1280x720">1280 × 720</option>
+              <option value="1920x1080">1920 × 1080</option>
+              <option value="2560x1440">2560 × 1440</option>
+              <option value="3840x2160">3840 × 2160</option>
+              <option value="custom">Custom</option>
+            </select>
+
+            <div class="settings-grid">
+              <label>
+                <span>Custom width</span>
+                <input id="camera-width" type="number" min="1" max="7680" step="1" required>
+              </label>
+              <label>
+                <span>Custom height</span>
+                <input id="camera-height" type="number" min="1" max="4320" step="1" required>
+              </label>
+            </div>
+
+            <label for="camera-fps-preset">Frame rate</label>
+            <select id="camera-fps-preset">
+              <option value="15">15 FPS</option>
+              <option value="24">24 FPS</option>
+              <option value="30">30 FPS</option>
+              <option value="60">60 FPS</option>
+              <option value="custom">Custom</option>
+            </select>
+            <label id="camera-custom-fps-field" hidden>
+              <span>Custom FPS</span>
+              <input id="camera-fps" type="number" min="0.01" max="240" step="0.01" required>
+            </label>
+
+            <div class="settings-comparison">
+              <div>
+                <small>Requested</small>
+                <strong id="camera-requested-summary">—</strong>
+              </div>
+              <div>
+                <small>Active</small>
+                <strong id="camera-actual-summary">—</strong>
+              </div>
+            </div>
+
+            <div class="settings-section display-settings">
+              <div class="settings-section-title">Display</div>
+              <label class="display-toggle">
+                <span class="display-toggle-copy">
+                  <strong>Show camera info</strong>
+                  <small>Resolution and frame rates</small>
+                </span>
+                <input id="show-camera-info" type="checkbox" role="switch">
+                <span class="toggle-track" aria-hidden="true"><span></span></span>
+              </label>
+            </div>
+
+            <div class="settings-section lane-settings">
+              <div class="settings-section-title">Lane Detection</div>
+              <label class="display-toggle">
+                <span class="display-toggle-copy">
+                  <strong>Lane Detection</strong>
+                  <small>Server-wide model inference</small>
+                </span>
+                <input id="lane-detection-enabled" type="checkbox" role="switch">
+                <span class="toggle-track" aria-hidden="true"><span></span></span>
+              </label>
+              <label class="display-toggle">
+                <span class="display-toggle-copy">
+                  <strong>Lane Overlay</strong>
+                  <small>Only for this browser view</small>
+                </span>
+                <input id="lane-overlay-enabled" type="checkbox" role="switch">
+                <span class="toggle-track" aria-hidden="true"><span></span></span>
+              </label>
+              <dl class="lane-metrics">
+                <div><dt>Model</dt><dd id="lane-model">—</dd></div>
+                <div><dt>Status</dt><dd id="lane-status">Disabled</dd></div>
+                <div><dt>Inference</dt><dd id="lane-inference">—</dd></div>
+                <div><dt>Processing</dt><dd id="lane-processing">—</dd></div>
+                <div><dt>Inference FPS</dt><dd id="lane-fps">—</dd></div>
+              </dl>
+              <small id="lane-status-detail" class="lane-status-detail"></small>
+            </div>
+
+            <p id="camera-settings-feedback" class="settings-feedback" role="status" aria-live="polite"></p>
+            <button id="camera-settings-apply" class="apply-button" type="submit">Apply</button>
+          </form>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>

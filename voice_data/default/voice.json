@@ -1,0 +1,9 @@
+{
+  "id": "default",
+  "name": "Default",
+  "reference_audio": "iu.wav",
+  "reference_text": "뭐 이런 것도 시켜? 얼음과 탄산수 넣고 설탕, 시럽도 넣고 오케이, 무슨 말인지 알았어 어? 일단 이거 갈았다, 갈았고 애플 민트",
+  "language": "Korean",
+  "description": "Default SHSNavi navigation voice",
+  "metadata": {}
+}

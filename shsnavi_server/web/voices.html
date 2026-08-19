@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Voice Profiles · SHSNavi Server</title>
+    <link rel="stylesheet" href="/static/models.css">
+    <script src="/static/voices.js" defer></script>
+  </head>
+  <body>
+    <div class="models-shell">
+      <header class="models-header">
+        <div class="models-brand">
+          <a class="home-link" href="/" aria-label="Back to Dashboard">←</a>
+          <div>
+            <p class="kicker">VOICE PROFILE REGISTRY</p>
+            <h1>SHSNavi Voices</h1>
+          </div>
+        </div>
+        <div class="header-actions">
+          <a class="section-link" href="/models">Models</a>
+          <a class="section-link" href="/tts/settings">TTS Settings</a>
+          <span id="registry-state" class="registry-state"><span></span>CONNECTING</span>
+          <button id="refresh-voices" type="button">Refresh</button>
+        </div>
+      </header>
+
+      <main>
+        <section class="intro" aria-labelledby="voices-title">
+          <div>
+            <p class="section-label">VOICE PROFILES</p>
+            <h2 id="voices-title">Reference audio profiles</h2>
+            <p class="intro-copy">Read-only inventory of reference audio used by selectable Qwen3-TTS Base models. Runtime model and clone mode are managed separately in TTS Settings.</p>
+          </div>
+          <dl class="summary-grid" aria-label="Voice registry summary">
+            <div><dt>Profiles</dt><dd id="voice-count">—</dd></div>
+            <div><dt>Available</dt><dd id="available-count">—</dd></div>
+            <div><dt>Errors</dt><dd id="error-count">—</dd></div>
+          </dl>
+        </section>
+
+        <p id="registry-feedback" class="registry-feedback" role="status" aria-live="polite">Loading voice profile registry…</p>
+        <div id="voice-grid" class="model-grid voice-grid" aria-live="polite"></div>
+
+        <section id="empty-registry" class="empty-registry" hidden>
+          <span class="empty-icon" aria-hidden="true">◇</span>
+          <h2>No voice profiles discovered</h2>
+          <p>Add a <code>voice.json</code> under the configured <code>voice_data</code> directory. This page does not create, upload, play, or delete audio.</p>
+        </section>
+      </main>
+    </div>
+    <noscript>This page requires JavaScript to query the voice profile registry.</noscript>
+  </body>
+</html>

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Models · SHSNavi Server</title>
+    <link rel="stylesheet" href="/static/models.css">
+    <script src="/static/models.js" defer></script>
+  </head>
+  <body>
+    <div class="models-shell">
+      <header class="models-header">
+        <div class="models-brand">
+          <a class="home-link" href="/" aria-label="Back to Dashboard">←</a>
+          <div>
+            <p class="kicker">MODEL REGISTRY</p>
+            <h1>SHSNavi Models</h1>
+          </div>
+        </div>
+        <div class="header-actions">
+          <a class="section-link" href="/voices">Voice Profiles</a>
+          <a class="section-link" href="/tts/settings">TTS Settings</a>
+          <span id="registry-state" class="registry-state"><span></span>CONNECTING</span>
+          <button id="refresh-models" type="button">Refresh</button>
+        </div>
+      </header>
+
+      <main>
+        <section class="intro" aria-labelledby="models-title">
+          <div>
+            <p class="section-label">MODELS</p>
+            <h2 id="models-title">Discovered model manifests</h2>
+            <p class="intro-copy">Filesystem model inventory with manifest-authorized downloads. Runtime loading and activation remain separate.</p>
+          </div>
+          <dl class="summary-grid" aria-label="Registry summary">
+            <div><dt>Models</dt><dd id="model-count">—</dd></div>
+            <div><dt>Available</dt><dd id="available-count">—</dd></div>
+            <div><dt>Errors</dt><dd id="error-count">—</dd></div>
+          </dl>
+        </section>
+
+        <p id="registry-feedback" class="registry-feedback" role="status" aria-live="polite">Loading model registry…</p>
+        <div id="model-groups" class="model-groups" aria-live="polite"></div>
+
+        <section id="empty-registry" class="empty-registry" hidden>
+          <span class="empty-icon" aria-hidden="true">◇</span>
+          <h2>No model manifests discovered</h2>
+          <p>Add a <code>model.json</code> under the configured <code>model_data</code> directory. Only manifests with approved download metadata can install files.</p>
+        </section>
+
+        <section class="ollama-section" aria-labelledby="ollama-title">
+          <div class="group-heading ollama-heading">
+            <div>
+              <p class="section-label">LLM / OLLAMA</p>
+              <h2 id="ollama-title">Local phrase model runtime</h2>
+            </div>
+            <span id="ollama-state" class="status-badge invalid">CHECKING</span>
+          </div>
+          <div class="ollama-grid">
+            <article class="model-card ollama-status-card">
+              <h3>Ollama</h3>
+              <dl class="model-facts">
+                <div><dt>Base URL</dt><dd id="ollama-base-url">—</dd></div>
+                <div><dt>Phrase Model</dt><dd id="ollama-configured-model">not configured</dd></div>
+                <div><dt>Model Status</dt><dd id="ollama-configured-status">not configured</dd></div>
+              </dl>
+              <p id="ollama-error" class="model-error" hidden></p>
+              <form id="ollama-pull-form" class="ollama-pull-form">
+                <label for="ollama-model-input">Ollama Model</label>
+                <div>
+                  <input id="ollama-model-input" name="model" maxlength="200" autocomplete="off" placeholder="model-name:tag" required>
+                  <button id="pull-model" class="action-button" type="submit">Pull Model</button>
+                </div>
+                <p id="ollama-pull-status" class="download-status" role="status" aria-live="polite"></p>
+              </form>
+            </article>
+            <article class="model-card ollama-models-card">
+              <div class="card-heading">
+                <h3>Installed Models</h3>
+                <span id="ollama-model-count" class="group-count">0 installed</span>
+              </div>
+              <div id="ollama-model-list" class="ollama-model-list">
+                <p class="empty-console">Checking Ollama models…</p>
+              </div>
+            </article>
+          </div>
+        </section>
+      </main>
+    </div>
+    <noscript>This page requires JavaScript to query the model registry.</noscript>
+  </body>
+</html>

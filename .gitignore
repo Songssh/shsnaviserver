@@ -1,0 +1,85 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.cache/
+.pytest_cache/
+.pytest-tmp/
+pytest_temp/
+pytest-cache-files-*/
+.hypothesis/
+.mypy_cache/
+.pyright/
+.ruff_cache/
+.tox/
+.nox/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Packaging and build output
+build/
+dist/
+*.egg-info/
+.eggs/
+wheels/
+
+# Test and coverage output
+tests/runtime/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+junit.xml
+
+# Application runtime data
+logs/
+captures/
+runtime/
+*.log
+*.pid
+*.tmp
+
+# Installed/downloaded model payloads; keep registry manifests
+model_data/*/*/*
+!model_data/*/*/model.json
+
+# Local voice references; keep profile manifests
+voice_data/**
+!voice_data/**/
+!voice_data/**/voice.json
+
+# Standalone ADAS experiment assets and generated media
+test_cpu_adas/**/*.mp4
+test_cpu_adas/**/*.avi
+test_cpu_adas/**/*.mkv
+test_cpu_adas/models/
+test_cpu_adas/*.pt
+test_cpu_adas/*.pth
+test_cpu_adas/*.onnx
+test_cpu_adas/yolo26n_openvino_model/
+test_cpu_adas/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Editors and operating systems
+.idea/
+.vscode/
+.vs/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini

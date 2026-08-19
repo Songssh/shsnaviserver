@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Protocol v1 Debug Console &middot; SHSNavi</title>
+    <link rel="stylesheet" href="/static/styles.css">
+    <link rel="stylesheet" href="/static/debug-console.css">
+    <script src="/static/guided-testing.js" defer></script>
+    <script src="/static/debug.js" defer></script>
+  </head>
+  <body class="protocol-console-body">
+    <div class="protocol-console">
+      <header class="console-header">
+        <div class="console-brand">
+          <a class="console-home" href="/" aria-label="Back to server dashboard">&larr;</a>
+          <div>
+            <p class="console-kicker">SHSNAVI VEHICLE SERVER</p>
+            <h1>Protocol v1 Debug Console</h1>
+          </div>
+        </div>
+
+        <div class="connection-summary" aria-label="Android connection summary">
+          <div class="connection-line">
+            <span id="socket-dot" class="signal-dot neutral"></span>
+            <strong id="socket-label">DISCONNECTED</strong>
+            <span id="device-label">No Android device</span>
+          </div>
+          <div class="connection-line">
+            <span id="health-dot" class="signal-dot neutral"></span>
+            <strong id="health-label">DISCONNECTED</strong>
+            <span id="protocol-label">Protocol v1</span>
+          </div>
+          <div class="connection-meta">
+            <span>Session <code id="session-label" title="">&mdash;</code></span>
+            <details id="capabilities-menu" class="capabilities-menu">
+              <summary>Capabilities: <strong id="capabilities-count">0</strong></summary>
+              <div id="capabilities-list" class="capabilities-popover">
+                <span>No capabilities reported</span>
+              </div>
+            </details>
+          </div>
+        </div>
+      </header>
+
+      <nav class="console-tabs" role="tablist" aria-label="Debug Console sections">
+        <button id="tab-command" class="console-tab active" type="button" role="tab" aria-selected="true" aria-controls="panel-command" data-tab="command">COMMAND</button>
+        <button id="tab-state" class="console-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-state" data-tab="state">STATE</button>
+        <button id="tab-voice" class="console-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-voice" data-tab="voice">VOICE EVENTS <span id="voice-tab-count" class="tab-count" hidden>0</span></button>
+        <button id="tab-logs" class="console-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-logs" data-tab="logs">LOGS <span id="logs-tab-count" class="tab-count" hidden>0</span></button>
+        <button id="tab-raw" class="console-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-raw" data-tab="raw">RAW PROTOCOL</button>
+        <span class="stream-state"><span id="stream-dot" class="signal-dot neutral"></span><span id="stream-label">Connecting live stream</span></span>
+      </nav>
+
+      <main class="console-main">
+        <section id="panel-command" class="tab-panel active" role="tabpanel" aria-labelledby="tab-command" data-panel="command">
+          <div class="section-heading">
+            <div>
+              <p class="section-caption">COMMAND WORKBENCH</p>
+              <h2>Build and inspect a managed command</h2>
+            </div>
+            <span id="action-availability" class="availability neutral">Awaiting capabilities</span>
+          </div>
+
+          <section class="test-context" aria-labelledby="test-context-title">
+            <div class="context-heading">
+              <div>
+                <p class="section-caption">TEST CONTEXT</p>
+                <h3 id="test-context-title">Guided flow workspace</h3>
+              </div>
+              <button id="clear-test-context" class="text-button" type="button">Clear UI Context</button>
+            </div>
+            <p class="context-note">Developer convenience only. Android and server snapshots remain authoritative.</p>
+            <dl class="context-grid">
+              <div><dt>Selected destination</dt><dd id="context-destination">None selected</dd></div>
+              <div><dt>Last place search</dt><dd id="context-search">Not run</dd></div>
+              <div><dt>Current route</dt><dd id="context-route">None</dd></div>
+              <div><dt>Guidance</dt><dd id="context-guidance">Unknown</dd></div>
+              <div><dt>Latest location</dt><dd id="context-location">Unavailable</dd></div>
+            </dl>
+            <div class="quick-flow" aria-label="Prepare test flow step">
+              <span>Prepare:</span>
+              <button type="button" data-prepare-action="places.search">Search Destination</button>
+              <button type="button" data-prepare-action="navigation.plan_route">Plan Selected</button>
+              <button type="button" data-prepare-action="navigation.start_guidance">Start Current Route</button>
+              <button type="button" data-prepare-action="navigation.get_state">Get State</button>
+              <button type="button" data-prepare-action="navigation.stop_guidance">Stop Guidance</button>
+              <button type="button" data-prepare-action="navigation.clear_route">Clear Route</button>
+            </div>
+          </section>
+
+          <label class="field action-field">
+            <span>Action</span>
+            <select id="action-select" autocomplete="off"></select>
+            <small id="action-description">Select a Protocol v1 action.</small>
+          </label>
+
+          <aside id="readiness-panel" class="readiness neutral" aria-live="polite">
+            <span id="readiness-label">CHECKING</span>
+            <p id="readiness-message">Checking test context.</p>
+            <button id="readiness-helper" class="text-button" type="button" hidden></button>
+          </aside>
+
+          <div class="workbench-grid">
+            <section class="workbench-pane" aria-labelledby="parameters-title">
+              <div class="pane-heading">
+                <h3 id="parameters-title">Parameters</h3>
+                <span id="parameter-count">0 fields</span>
+              </div>
+              <form id="parameter-form" class="parameter-form" novalidate></form>
+            </section>
+
+            <section class="workbench-pane preview-pane" aria-labelledby="preview-title">
+              <div class="pane-heading">
+                <h3 id="preview-title">Request Preview</h3>
+                <button id="copy-preview" class="text-button" type="button">Copy JSON</button>
+              </div>
+              <p class="preview-note">The exact object passed to the managed send path. IDs and timestamp refresh at send time.</p>
+              <pre id="request-preview" class="json-view" tabindex="0"></pre>
+            </section>
+          </div>
+
+          <div class="workbench-footer">
+            <p id="command-feedback" class="inline-feedback" role="status" aria-live="polite"></p>
+            <div class="button-row">
+              <button id="reset-command" class="button secondary" type="button">Reset</button>
+              <button id="send-command" class="button primary" type="button">Send Command <kbd>Ctrl ↵</kbd></button>
+            </div>
+          </div>
+
+          <section id="last-execution" class="last-execution" aria-labelledby="last-execution-title" hidden>
+            <div class="section-heading compact">
+              <div>
+                <p class="section-caption">LAST EXECUTION</p>
+                <h2 id="last-execution-title">Managed lifecycle</h2>
+              </div>
+              <span id="execution-state" class="execution-state neutral">IDLE</span>
+            </div>
+            <dl class="execution-metrics">
+              <div><dt>Action</dt><dd id="execution-action">&mdash;</dd></div>
+              <div><dt>Command ID</dt><dd><code id="execution-command-id" title="">&mdash;</code></dd></div>
+              <div><dt>Sent</dt><dd id="execution-sent">&mdash;</dd></div>
+              <div><dt>Completed</dt><dd id="execution-completed">&mdash;</dd></div>
+              <div><dt>Latency</dt><dd id="execution-latency">&mdash;</dd></div>
+            </dl>
+            <div class="execution-actions">
+              <div class="segmented-control" role="group" aria-label="Execution JSON view">
+                <button class="segment active" type="button" data-execution-view="request">Request</button>
+                <button class="segment" type="button" data-execution-view="response">Response</button>
+              </div>
+              <button id="view-related-logs" class="button secondary" type="button">View Related Logs</button>
+            </div>
+            <pre id="execution-json" class="json-view execution-json" tabindex="0"></pre>
+            <section id="guided-result" class="guided-result" aria-labelledby="guided-result-title" hidden>
+              <div class="guided-result-heading">
+                <div>
+                  <p class="section-caption">GUIDED RESULT</p>
+                  <h3 id="guided-result-title">Next-step inspector</h3>
+                </div>
+                <span id="guided-result-summary"></span>
+              </div>
+              <div id="guided-result-body"></div>
+              <div id="guided-next-actions" class="guided-next-actions"></div>
+            </section>
+          </section>
+        </section>
+
+        <section id="panel-state" class="tab-panel" role="tabpanel" aria-labelledby="tab-state" data-panel="state" hidden>
+          <div class="section-heading">
+            <div>
+              <p class="section-caption">STATE</p>
+              <h2>Current server-owned Android snapshot</h2>
+            </div>
+            <div class="state-refresh-control">
+              <span id="refresh-snapshot-feedback" role="status" aria-live="polite"></span>
+              <button id="refresh-snapshot" class="button secondary" type="button">Refresh Snapshot</button>
+            </div>
+          </div>
+          <p class="section-intro">This tab is observation-only. Use the Command Workbench for navigation mutations and Android state requests.</p>
+
+          <div class="state-grid">
+            <section class="state-group">
+              <h3>Android</h3>
+              <dl class="state-list">
+                <div><dt>Connected</dt><dd id="state-connected">No</dd></div>
+                <div><dt>Device</dt><dd id="state-device">&mdash;</dd></div>
+                <div><dt>Session</dt><dd><code id="state-session" title="">&mdash;</code></dd></div>
+                <div><dt>Health</dt><dd id="state-health">DISCONNECTED</dd></div>
+                <div><dt>Connection changed</dt><dd id="state-connection-changed">&mdash;</dd></div>
+              </dl>
+            </section>
+            <section class="state-group">
+              <h3>Navigation</h3>
+              <dl class="state-list">
+                <div><dt>Mode</dt><dd id="state-navigation-mode">&mdash;</dd></div>
+                <div><dt>Guidance</dt><dd id="state-guidance">&mdash;</dd></div>
+                <div><dt>Destination name</dt><dd id="state-destination-name">&mdash;</dd></div>
+                <div><dt>Destination address</dt><dd id="state-destination-address">&mdash;</dd></div>
+                <div><dt>Destination coordinate</dt><dd id="state-destination-coordinate">&mdash;</dd></div>
+                <div><dt>Selected route</dt><dd><code id="state-navigation-route-id">&mdash;</code></dd></div>
+                <div><dt>Route session</dt><dd><code id="state-navigation-route-session">&mdash;</code></dd></div>
+                <div><dt>Last snapshot update</dt><dd id="state-navigation-updated">&mdash;</dd></div>
+              </dl>
+            </section>
+            <section class="state-group">
+              <h3>Location</h3>
+              <dl class="state-list">
+                <div><dt>Latitude</dt><dd id="state-latitude">&mdash;</dd></div>
+                <div><dt>Longitude</dt><dd id="state-longitude">&mdash;</dd></div>
+                <div><dt>Source</dt><dd id="state-location-source">&mdash;</dd></div>
+                <div><dt>Trusted</dt><dd id="state-location-trusted">&mdash;</dd></div>
+                <div><dt>Age</dt><dd id="state-location-age">&mdash;</dd></div>
+                <div><dt>Telemetry update</dt><dd id="state-location-telemetry-updated">&mdash;</dd></div>
+              </dl>
+            </section>
+            <section class="state-group">
+              <h3>Motion</h3>
+              <dl class="state-list">
+                <div><dt>Speed</dt><dd id="state-motion-speed">&mdash;</dd></div>
+                <div><dt>Speed trusted</dt><dd id="state-motion-speed-trusted">&mdash;</dd></div>
+                <div><dt>Heading</dt><dd id="state-motion-heading">&mdash;</dd></div>
+                <div><dt>Heading trusted</dt><dd id="state-motion-heading-trusted">&mdash;</dd></div>
+                <div><dt>Altitude</dt><dd id="state-motion-altitude">&mdash;</dd></div>
+              </dl>
+            </section>
+            <section class="state-group">
+              <h3>Road</h3>
+              <dl class="state-list">
+                <div><dt>Road name</dt><dd id="state-road-name">&mdash;</dd></div>
+                <div><dt>Traffic state raw</dt><dd id="state-road-traffic-raw">&mdash;</dd></div>
+                <div><dt>Traffic speed</dt><dd id="state-road-traffic-speed">&mdash;</dd></div>
+              </dl>
+            </section>
+            <section class="state-group">
+              <h3>Current Route</h3>
+              <dl class="state-list">
+                <div><dt>Selected route</dt><dd><code id="state-route-id">&mdash;</code></dd></div>
+                <div><dt>Route session</dt><dd><code id="state-route-session">&mdash;</code></dd></div>
+                <div><dt>Remaining distance</dt><dd id="state-route-remaining-distance">&mdash;</dd></div>
+                <div><dt>Remaining time</dt><dd id="state-route-remaining-time">&mdash;</dd></div>
+                <div><dt>Total distance</dt><dd id="state-route-total-distance">&mdash;</dd></div>
+                <div><dt>Total time</dt><dd id="state-route-total-time">&mdash;</dd></div>
+              </dl>
+            </section>
+            <section class="state-group">
+              <h3>Maneuver</h3>
+              <p class="state-subheading">Current</p>
+              <dl class="state-list">
+                <div><dt>Type</dt><dd id="state-maneuver-current-type">&mdash;</dd></div>
+                <div><dt>Raw type</dt><dd id="state-maneuver-current-raw">&mdash;</dd></div>
+                <div><dt>Name</dt><dd id="state-maneuver-current-name">&mdash;</dd></div>
+                <div><dt>Toward</dt><dd id="state-maneuver-current-toward">&mdash;</dd></div>
+                <div><dt>Distance</dt><dd id="state-maneuver-current-distance">&mdash;</dd></div>
+              </dl>
+              <p class="state-subheading">Next</p>
+              <dl class="state-list">
+                <div><dt>Type</dt><dd id="state-maneuver-next-type">&mdash;</dd></div>
+                <div><dt>Raw type</dt><dd id="state-maneuver-next-raw">&mdash;</dd></div>
+                <div><dt>Name</dt><dd id="state-maneuver-next-name">&mdash;</dd></div>
+                <div><dt>Toward</dt><dd id="state-maneuver-next-toward">&mdash;</dd></div>
+                <div><dt>Distance</dt><dd id="state-maneuver-next-distance">&mdash;</dd></div>
+              </dl>
+            </section>
+            <section class="state-group">
+              <h3>Safety</h3>
+              <dl class="state-list">
+                <div><dt>Speeding</dt><dd id="state-safety-speeding">&mdash;</dd></div>
+                <div><dt>Violation camera speed limit</dt><dd id="state-safety-speed-limit">&mdash;</dd></div>
+              </dl>
+              <div class="state-table" aria-label="Upcoming safety events">
+                <div class="state-table-row state-table-head" aria-hidden="true">
+                  <span>Type</span><span>Raw</span><span>Distance</span><span>Speed limit</span>
+                </div>
+                <div id="state-safety-upcoming"></div>
+              </div>
+            </section>
+            <section class="state-group">
+              <h3>Lane</h3>
+              <p id="state-lane-status" class="state-data-status">Lane data: &mdash;</p>
+              <dl class="state-list">
+                <div><dt>Available</dt><dd id="state-lane-available">&mdash;</dd></div>
+                <div><dt>Total lanes</dt><dd id="state-lane-total">&mdash;</dd></div>
+                <div><dt>Recommended lanes</dt><dd id="state-lane-recommended">&mdash;</dd></div>
+              </dl>
+            </section>
+            <section class="state-group state-group-wide">
+              <h3>Raw Snapshot</h3>
+              <pre id="state-raw-snapshot" class="json-view state-raw-snapshot" tabindex="0">&mdash;</pre>
+            </section>
+          </div>
+        </section>
+
+        <section id="panel-voice" class="tab-panel" role="tabpanel" aria-labelledby="tab-voice" data-panel="voice" hidden>
+          <div class="section-heading">
+            <div>
+              <p class="section-caption">VOICE EVENTS</p>
+              <h2>Transient Android navigation guidance</h2>
+            </div>
+            <div class="voice-toolbar">
+              <span id="voice-event-count">0 recent events</span>
+              <button id="refresh-voice-events" class="button secondary" type="button">Refresh Events</button>
+            </div>
+          </div>
+          <p class="section-intro">Observation-only semantic events. They are not command lifecycle records or canonical navigation state.</p>
+          <div id="voice-event-list" class="voice-event-list" aria-live="polite">
+            <p class="empty-console">Loading voice events&hellip;</p>
+          </div>
+          <div class="tts-pipeline-heading">
+            <div>
+              <p class="section-caption">TTS PIPELINE</p>
+              <h3>Recent generation jobs</h3>
+            </div>
+            <div class="voice-toolbar">
+              <span id="tts-runtime-state">Runtime &mdash;</span>
+              <span id="tts-job-count">0 recent jobs</span>
+              <button id="refresh-tts-jobs" class="button secondary" type="button">Refresh TTS</button>
+            </div>
+          </div>
+          <p class="section-intro tts-pipeline-intro">Bounded in-memory job observations and temporary delivery artifacts. This is not an audio cache.</p>
+          <div id="tts-job-list" class="tts-job-list" aria-live="polite">
+            <p class="empty-console">Loading TTS jobs&hellip;</p>
+          </div>
+        </section>
+
+        <section id="panel-logs" class="tab-panel logs-panel" role="tabpanel" aria-labelledby="tab-logs" data-panel="logs" hidden>
+          <div class="section-heading">
+            <div>
+              <p class="section-caption">LOGS</p>
+              <h2>Structured protocol history</h2>
+            </div>
+            <button id="new-logs-button" class="new-logs-button" type="button" hidden>+ <span id="new-logs-count">0</span> new logs</button>
+          </div>
+
+          <form id="log-filters" class="log-filters">
+            <label class="field compact"><span>Level</span><select id="log-level"><option value="">All</option><option value="info">Info</option><option value="warning">Warning</option><option value="error">Error</option></select></label>
+            <label class="field compact"><span>Direction</span><select id="log-direction"><option value="">All</option><option value="server_to_android">Server &rarr; Android</option><option value="android_to_server">Android &rarr; Server</option><option value="server_internal">Server internal</option></select></label>
+            <label class="field compact"><span>Type</span><input id="log-type" type="search" placeholder="command.result" autocomplete="off"></label>
+            <label class="field compact"><span>Action</span><select id="log-action"><option value="">All</option></select></label>
+            <label class="field compact"><span>Session</span><select id="log-session"><option value="current">Current</option><option value="">All</option></select></label>
+            <label class="field compact log-search"><span>Search</span><input id="log-search" type="search" placeholder="command id / action / message" autocomplete="off"></label>
+            <button id="clear-log-filters" class="button secondary filter-clear" type="button">Clear</button>
+          </form>
+
+          <div id="related-filter" class="related-filter" hidden>
+            <span>command_id = <code id="related-command-id"></code></span>
+            <button id="clear-related-filter" type="button" aria-label="Clear related command filter">&times;</button>
+          </div>
+
+          <div class="log-workspace">
+            <div class="log-browser">
+              <div class="log-summary">
+                <span id="log-range">0 results</span>
+                <span id="log-retention">0 retained in bounded memory</span>
+              </div>
+              <div class="log-table-header" aria-hidden="true">
+                <span>Time</span><span>Dir</span><span>Type</span><span>Action</span><span>Status</span><span>Command ID</span>
+              </div>
+              <div id="log-list" class="log-list" aria-live="polite">
+                <p class="empty-console">Loading structured logs&hellip;</p>
+              </div>
+              <nav id="log-pagination" class="pagination" aria-label="Log pages"></nav>
+            </div>
+
+            <aside id="log-detail" class="log-detail" aria-labelledby="log-detail-title">
+              <div class="pane-heading">
+                <h3 id="log-detail-title">Log Detail</h3>
+                <button id="copy-log-json" class="text-button" type="button" disabled>Copy JSON</button>
+              </div>
+              <div id="log-detail-empty" class="detail-empty">Select a log row to inspect protocol metadata and raw JSON.</div>
+              <div id="log-detail-content" hidden>
+                <dl class="detail-metadata">
+                  <div><dt>Timestamp</dt><dd id="detail-timestamp">&mdash;</dd></div>
+                  <div><dt>Direction</dt><dd id="detail-direction">&mdash;</dd></div>
+                  <div><dt>Type</dt><dd id="detail-type">&mdash;</dd></div>
+                  <div><dt>Action</dt><dd id="detail-action">&mdash;</dd></div>
+                  <div><dt>Command ID</dt><dd><code id="detail-command-id">&mdash;</code></dd></div>
+                  <div><dt>Status</dt><dd id="detail-status">&mdash;</dd></div>
+                  <div><dt>Latency</dt><dd id="detail-latency">&mdash;</dd></div>
+                </dl>
+                <h4>RAW JSON</h4>
+                <pre id="detail-json" class="json-view detail-json" tabindex="0"></pre>
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <section id="panel-raw" class="tab-panel" role="tabpanel" aria-labelledby="tab-raw" data-panel="raw" hidden>
+          <div class="section-heading">
+            <div>
+              <p class="section-caption">RAW PROTOCOL</p>
+              <h2>Fire-and-forget WebSocket message</h2>
+            </div>
+            <span class="unsafe-badge">UNSAFE / VALIDATION BYPASSED</span>
+          </div>
+          <div class="raw-warning">
+            This path sends an arbitrary JSON object directly to the active Android socket. It does not create or track a managed command lifecycle.
+          </div>
+          <label class="field raw-field">
+            <span>Complete protocol JSON object</span>
+            <textarea id="raw-message" rows="20" spellcheck="false"></textarea>
+          </label>
+          <div class="workbench-footer">
+            <p id="raw-feedback" class="inline-feedback" role="status" aria-live="polite"></p>
+            <div class="button-row split">
+              <div>
+                <button id="format-raw" class="button secondary" type="button">Format JSON</button>
+                <button id="clear-raw" class="button secondary" type="button">Clear</button>
+              </div>
+              <button id="send-raw" class="button danger" type="button">Send Raw</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>

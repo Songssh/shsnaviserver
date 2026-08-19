@@ -1,0 +1,55 @@
+server:
+  host: "0.0.0.0"
+  port: 8765
+
+protocol:
+  version: 1
+
+android:
+  heartbeat_healthy_seconds: 10
+  heartbeat_stale_seconds: 30
+
+debug:
+  memory_event_limit: 1000
+
+logging:
+  directory: "logs"
+  max_file_mb: 10
+  backup_count: 5
+
+capture:
+  directory: "captures"
+
+commands:
+  ack_timeout_seconds: 3
+  result_timeout_seconds: 20
+  history_limit: 200
+
+models:
+  directory: "model_data"
+
+voices:
+  directory: "voice_data"
+
+tts:
+  model_id: "qwen3_tts_1_7b"
+  device: "auto"
+  temporary_directory: "runtime/tts"
+  queue_size: 4
+  history_limit: 100
+  audio_ttl_seconds: 300
+  max_audio_files: 50
+
+lane_detection:
+  enabled: false
+  model_id: "shslane_tiny_v0"
+  device: "cpu"
+  overlay_opacity: 0.45
+
+ollama:
+  base_url: "http://127.0.0.1:11434"
+  request_timeout_s: 60
+
+llm:
+  provider: "ollama"
+  model: ""

@@ -1,0 +1,18 @@
+{
+  "id": "qwen3_tts_1_7b",
+  "name": "Qwen3-TTS 1.7B Base",
+  "type": "tts",
+  "version": "1.7B",
+  "runtime": "transformers",
+  "entrypoint": "model.safetensors",
+  "description": "Qwen3-TTS 12Hz 1.7B Base model for reference-audio voice cloning.",
+  "download": {
+    "provider": "huggingface",
+    "repo_id": "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+  },
+  "metadata": {
+    "voice_cloning": true,
+    "upstream_model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+    "voice_profiles": "/api/voices"
+  }
+}
