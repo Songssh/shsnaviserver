@@ -42,6 +42,7 @@ tts:
 
 lane_detection:
   enabled: false
+  correction_enabled: false
   model_id: "shslane_tiny_v0"
   device: "cpu"
   overlay_opacity: 0.45

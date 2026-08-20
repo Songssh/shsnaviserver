@@ -262,6 +262,9 @@ def test_model_api_returns_404_and_models_page_is_static(
     assert stylesheet.status_code == 200
     assert "MODEL REGISTRY" in page.text
     assert "/api/models" in script.text
+    assert "/api/perception/lane/status" in script.text
+    assert "FILES AVAILABLE" in script.text
+    assert "Files ready" in page.text
     assert all(
         action not in page.text
         for action in ["Download", "Upload", "Delete", "Activate", "Unload"]

@@ -377,9 +377,17 @@ def test_configuration_defaults_and_clear_validation_error(runtime_path: Path) -
     assert loaded.commands.history_limit == 200
     assert loaded.lane_detection is not None
     assert loaded.lane_detection.enabled is False
+    assert loaded.lane_detection.correction_enabled is False
     assert loaded.lane_detection.model_id == "shslane_tiny_v0"
     assert loaded.lane_detection.device == "cpu"
     assert loaded.lane_detection.overlay_opacity == 0.45
+
+    correction = runtime_path / "correction.yaml"
+    correction.write_text(
+        "lane_detection:\n  correction_enabled: true\n",
+        encoding="utf-8",
+    )
+    assert load_settings(correction).lane_detection.correction_enabled is True
 
     invalid = runtime_path / "invalid.yaml"
     invalid.write_text(

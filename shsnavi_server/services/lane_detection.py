@@ -12,8 +12,12 @@ import numpy as np
 
 from shsnavi_server.perception import (
     LaneContractError,
+    LaneCorrectionResult,
+    LaneCorrectionProcessor,
     LaneDetectorError,
+    LaneFrameMetadata,
     LaneModelMissingError,
+    LaneObservation,
     LaneOverlayRenderer,
     LanePrediction,
 )
@@ -45,6 +49,8 @@ class LaneDetectorLike(Protocol):
 
     def describe(self) -> dict[str, Any]: ...
 
+    def unload(self) -> None: ...
+
     def close(self) -> None: ...
 
 
@@ -61,7 +67,12 @@ class LaneDetectionResult:
     original_width: int
     original_height: int
     mask: np.ndarray
+    correction: LaneCorrectionResult | None
     inference_ms: float
+    preprocessing_ms: float
+    postprocessing_ms: float
+    correction_ms: float | None
+    overlay_ms: float
     processing_ms: float
 
 
@@ -91,7 +102,9 @@ class LaneDetectionService:
         camera: CameraFrameSource,
         detector: LaneDetectorLike,
         renderer: LaneOverlayRenderer,
+        corrector: LaneCorrectionProcessor | None = None,
         enabled: bool = False,
+        correction_enabled: bool = False,
         jpeg_encoder: JpegEncoder | None = None,
         frame_wait_timeout_seconds: float = 0.5,
         thread_join_timeout_seconds: float = 2.0,
@@ -100,9 +113,12 @@ class LaneDetectionService:
             raise ValueError("frame_wait_timeout_seconds must be positive")
         if thread_join_timeout_seconds <= 0:
             raise ValueError("thread_join_timeout_seconds must be positive")
+        if correction_enabled and corrector is None:
+            raise ValueError("A lane corrector is required when correction is enabled")
         self._camera = camera
         self._detector = detector
         self._renderer = renderer
+        self._corrector = corrector
         self._jpeg_encoder = jpeg_encoder or _opencv_jpeg_encoder
         self._frame_wait_timeout_seconds = frame_wait_timeout_seconds
         self._thread_join_timeout_seconds = thread_join_timeout_seconds
@@ -113,6 +129,8 @@ class LaneDetectionService:
         self._started = False
         self._closed = False
         self._enabled = bool(enabled)
+        self._correction_enabled = bool(correction_enabled)
+        self._settings_revision = 0
         self._load_blocked = False
         self._state = "loading" if enabled else "disabled"
         self._error: str | None = None
@@ -142,21 +160,61 @@ class LaneDetectionService:
             thread.start()
 
     def set_enabled(self, enabled: bool) -> dict[str, Any]:
-        normalized = bool(enabled)
+        return self.update_settings(enabled=enabled)
+
+    def set_correction_enabled(self, enabled: bool) -> dict[str, Any]:
+        return self.update_settings(correction_enabled=enabled)
+
+    def update_settings(
+        self,
+        *,
+        enabled: bool | None = None,
+        correction_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        if enabled is None and correction_enabled is None:
+            raise ValueError("At least one lane setting must be provided")
+        normalized_enabled = bool(enabled) if enabled is not None else None
+        normalized_correction = (
+            bool(correction_enabled) if correction_enabled is not None else None
+        )
+        if normalized_correction and self._corrector is None:
+            raise RuntimeError("Lane correction is unavailable")
+        unload = False
+        reset_correction = False
         with self._condition:
             if self._closed:
                 raise RuntimeError("Lane detection service is already closed")
-            if normalized == self._enabled:
-                self._condition.notify_all()
-            else:
-                self._enabled = normalized
+            detection_changed = (
+                normalized_enabled is not None
+                and normalized_enabled != self._enabled
+            )
+            correction_changed = (
+                normalized_correction is not None
+                and normalized_correction != self._correction_enabled
+            )
+            if detection_changed:
+                self._enabled = normalized_enabled
+                unload = not self._enabled
+                reset_correction = True
                 self._load_blocked = False
                 self._error = None
                 self._clear_output_locked(clear_result=True)
                 self._completion_times.clear()
                 self._fps = None
-                self._state = "loading" if normalized else "disabled"
-                self._condition.notify_all()
+                self._state = "loading" if self._enabled else "disabled"
+            if correction_changed:
+                self._correction_enabled = normalized_correction
+                reset_correction = True
+                self._clear_output_locked(clear_result=True)
+                self._completion_times.clear()
+                self._fps = None
+            if detection_changed or correction_changed:
+                self._settings_revision += 1
+            self._condition.notify_all()
+        if reset_correction:
+            self._reset_corrector()
+        if unload:
+            self._unload_detector()
         return self.status()
 
     def status(self) -> dict[str, Any]:
@@ -174,15 +232,40 @@ class LaneDetectionService:
             )
             return {
                 "enabled": self._enabled,
+                "correction_enabled": self._correction_enabled,
                 "available": bool(description.get("available")),
+                "loaded": bool(description.get("loaded")),
                 "overlay_available": overlay_available,
                 "model_id": description.get("id"),
                 "model": description.get("model"),
                 "device": description.get("device", "cpu"),
                 "input_size": description.get("input_size"),
                 "threshold": description.get("threshold"),
+                "model_load_ms": self._rounded_metric(
+                    description.get("model_load_ms")
+                ),
+                "warmup_ms": self._rounded_metric(description.get("warmup_ms")),
+                "preprocessing_ms": (
+                    round(result.preprocessing_ms, 2) if result is not None else None
+                ),
                 "inference_ms": (
                     round(result.inference_ms, 2) if result is not None else None
+                ),
+                "postprocessing_ms": (
+                    round(result.postprocessing_ms, 2) if result is not None else None
+                ),
+                "correction_ms": (
+                    round(result.correction_ms, 2)
+                    if result is not None and result.correction_ms is not None
+                    else None
+                ),
+                "tracks": (
+                    result.correction.track_count
+                    if result is not None and result.correction is not None
+                    else 0
+                ),
+                "overlay_ms": (
+                    round(result.overlay_ms, 2) if result is not None else None
                 ),
                 "processing_ms": (
                     round(result.processing_ms, 2) if result is not None else None
@@ -290,6 +373,7 @@ class LaneDetectionService:
             self._detector.close()
         except Exception:
             logger.exception("Lane detector close failed")
+        self._reset_corrector()
         with self._condition:
             self._clear_output_locked(clear_result=True)
             self._condition.notify_all()
@@ -337,7 +421,6 @@ class LaneDetectionService:
                     if not self._enabled or self._closed:
                         break
                 if frame is None:
-                    camera_status = self._camera.status()
                     with self._condition:
                         if self._enabled:
                             self._state = "no_camera"
@@ -347,11 +430,41 @@ class LaneDetectionService:
                 last_sequence = frame.sequence
                 with self._condition:
                     self._last_processed_sequence = frame.sequence
+                    correction_enabled = self._correction_enabled
+                    settings_revision = self._settings_revision
                 processing_started = time.perf_counter()
                 try:
                     prediction = self._detector.detect(frame.frame)
-                    overlay = self._renderer.render(frame.frame, prediction.mask)
+                    correction: LaneCorrectionResult | None = None
+                    correction_ms: float | None = None
+                    if correction_enabled:
+                        if self._corrector is None:
+                            raise RuntimeError("Lane correction is unavailable")
+                        correction_started = time.perf_counter()
+                        height, width = frame.frame.shape[:2]
+                        correction = self._corrector.process(
+                            LaneObservation(mask=prediction.mask),
+                            LaneFrameMetadata(
+                                source_sequence=frame.sequence,
+                                camera_generation=frame.generation,
+                                captured_monotonic=frame.captured_monotonic,
+                                width=int(width),
+                                height=int(height),
+                            ),
+                        )
+                        correction_ms = (
+                            time.perf_counter() - correction_started
+                        ) * 1000.0
+                    overlay_started = time.perf_counter()
+                    if correction is None:
+                        overlay = self._renderer.render(frame.frame, prediction.mask)
+                    else:
+                        overlay = self._renderer.render_curves(
+                            frame.frame,
+                            [curve.points for curve in correction.curves],
+                        )
                     jpeg = self._jpeg_encoder(overlay)
+                    overlay_ms = (time.perf_counter() - overlay_started) * 1000.0
                 except Exception as exc:
                     logger.exception(
                         "Lane frame processing failed: generation=%d sequence=%d",
@@ -387,11 +500,20 @@ class LaneDetectionService:
                     original_width=int(width),
                     original_height=int(height),
                     mask=prediction.mask,
+                    correction=correction,
                     inference_ms=prediction.inference_ms,
+                    preprocessing_ms=prediction.preprocessing_ms,
+                    postprocessing_ms=prediction.postprocessing_ms,
+                    correction_ms=correction_ms,
+                    overlay_ms=overlay_ms,
                     processing_ms=processing_ms,
                 )
                 with self._condition:
-                    if not self._enabled or self._closed:
+                    if (
+                        not self._enabled
+                        or self._closed
+                        or settings_revision != self._settings_revision
+                    ):
                         continue
                     current_generation = self._camera.status().get("generation")
                     if current_generation != frame.generation:
@@ -430,6 +552,29 @@ class LaneDetectionService:
         self._overlay_generation = None
         if clear_result:
             self._last_result = None
+
+    def _unload_detector(self) -> None:
+        unload = getattr(self._detector, "unload", None)
+        if not callable(unload):
+            return
+        try:
+            unload()
+        except Exception:
+            logger.exception("Lane detector unload failed")
+
+    def _reset_corrector(self) -> None:
+        if self._corrector is None:
+            return
+        try:
+            self._corrector.reset()
+        except Exception:
+            logger.exception("Lane corrector reset failed")
+
+    @staticmethod
+    def _rounded_metric(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return round(float(value), 2)
 
     def _describe_detector(self) -> dict[str, Any]:
         describe = getattr(self._detector, "describe", None)

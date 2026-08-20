@@ -84,6 +84,7 @@ class TtsSettings:
 @dataclass(frozen=True, slots=True)
 class LaneDetectionSettings:
     enabled: bool = False
+    correction_enabled: bool = False
     model_id: str = "shslane_tiny_v0"
     device: str = "cpu"
     overlay_opacity: float = 0.45
@@ -409,6 +410,11 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
             enabled=_boolean(
                 lane_detection.get("enabled"),
                 key="lane_detection.enabled",
+                default=False,
+            ),
+            correction_enabled=_boolean(
+                lane_detection.get("correction_enabled"),
+                key="lane_detection.correction_enabled",
                 default=False,
             ),
             model_id=_string(

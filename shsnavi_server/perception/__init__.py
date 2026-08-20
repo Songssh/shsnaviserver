@@ -9,15 +9,33 @@ from .lane_detector import (
     LanePrediction,
     LaneRuntimeError,
 )
+from .lane_correction import (
+    LaneCorrectionConfig,
+    LaneCorrectionError,
+    LaneCorrectionProcessor,
+    LaneCorrectionResult,
+    LaneCurve,
+    LaneFrameMetadata,
+    LaneObservation,
+    PolynomialLaneCorrector,
+)
 from .lane_overlay import LaneOverlayRenderer
 
 __all__ = [
     "LaneContractError",
+    "LaneCorrectionConfig",
+    "LaneCorrectionError",
+    "LaneCorrectionProcessor",
+    "LaneCorrectionResult",
+    "LaneCurve",
     "LaneDeploymentConfig",
     "LaneDetector",
     "LaneDetectorError",
     "LaneModelMissingError",
+    "LaneFrameMetadata",
+    "LaneObservation",
     "LaneOverlayRenderer",
     "LanePrediction",
     "LaneRuntimeError",
+    "PolynomialLaneCorrector",
 ]

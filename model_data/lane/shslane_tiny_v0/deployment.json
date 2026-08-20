@@ -1,0 +1,23 @@
+{
+  "model": "SHSLane-Tiny v0",
+  "runtime": "torchscript",
+  "input_width": 512,
+  "input_height": 288,
+  "input_channels": 3,
+  "input_color": "RGB",
+  "input_dtype": "float32",
+  "input_layout": "NCHW",
+  "input_range": [0.0, 1.0],
+  "normalization": {
+    "type": "none"
+  },
+  "resize_mode": "resize",
+  "output_type": "logits",
+  "activation": "sigmoid",
+  "output_path": [],
+  "output_layout": "NCHW",
+  "output_channel": 0,
+  "output_width": 512,
+  "output_height": 288,
+  "threshold": 0.45
+}

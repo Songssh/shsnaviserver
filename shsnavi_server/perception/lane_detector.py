@@ -87,6 +87,12 @@ class LaneDeploymentConfig(BaseModel):
             raise ValueError("input_range must contain two finite ascending values")
         if not math.isfinite(self.threshold):
             raise ValueError("threshold must be finite")
+        if not 0.0 <= self.threshold <= 1.0:
+            raise ValueError("threshold must be between 0 and 1")
+        if self.output_type == "logits" and self.activation != "sigmoid":
+            raise ValueError("logit output requires sigmoid activation")
+        if self.output_type == "probability" and self.activation != "none":
+            raise ValueError("probability output must not apply another activation")
         if self.resize_mode == "letterbox":
             if self.letterbox_color is None:
                 raise ValueError("letterbox_color is required for resize_mode 'letterbox'")
@@ -106,6 +112,8 @@ class LaneDeploymentConfig(BaseModel):
 class LanePrediction:
     mask: np.ndarray
     inference_ms: float
+    preprocessing_ms: float = 0.0
+    postprocessing_ms: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +158,8 @@ class LaneDetector:
         self._config: LaneDeploymentConfig | None = None
         self._model_name = model_id
         self._load_error: str | None = None
+        self._model_load_ms: float | None = None
+        self._warmup_ms: float | None = None
 
     @property
     def model_id(self) -> str:
@@ -183,13 +193,34 @@ class LaneDetector:
                 return
             try:
                 model_path, config, name = self._resolve_contract()
+                load_started = time.perf_counter()
                 model = self._runtime_loader(model_path, self._device)
                 evaluator = getattr(model, "eval", None)
                 if callable(evaluator):
                     evaluator()
+                model_load_ms = (time.perf_counter() - load_started) * 1000.0
+
+                # One contract-sized warm-up validates the declared output before the
+                # camera worker starts and keeps first-use JIT setup out of FPS metrics.
+                warmup_frame = np.zeros(
+                    (config.input_height, config.input_width, config.input_channels),
+                    dtype=np.uint8,
+                )
+                warmup_input, _ = self._prepare_input(warmup_frame, config)
+                warmup_started = time.perf_counter()
+                try:
+                    warmup_output = self._runtime_runner(model, warmup_input)
+                except Exception as exc:
+                    raise LaneRuntimeError(f"TorchScript warm-up failed: {exc}") from exc
+                selected = self._extract_output(warmup_output, config.output_path)
+                self._score_map(selected, config)
+                warmup_ms = (time.perf_counter() - warmup_started) * 1000.0
             except LaneModelMissingError:
                 raise
             except LaneContractError:
+                raise
+            except LaneRuntimeError as exc:
+                self._load_error = str(exc)
                 raise
             except Exception as exc:
                 self._load_error = f"TorchScript model load failed: {exc}"
@@ -198,6 +229,8 @@ class LaneDetector:
             self._config = config
             self._model_name = name
             self._load_error = None
+            self._model_load_ms = model_load_ms
+            self._warmup_ms = warmup_ms
 
     def detect(self, frame_bgr: np.ndarray) -> LanePrediction:
         self.ensure_loaded()
@@ -207,13 +240,16 @@ class LaneDetector:
         if model is None or config is None:  # pragma: no cover - defensive invariant
             raise LaneRuntimeError("Lane model is not loaded")
 
+        preprocessing_started = time.perf_counter()
         input_array, geometry = self._prepare_input(frame_bgr, config)
+        preprocessing_ms = (time.perf_counter() - preprocessing_started) * 1000.0
         started = time.perf_counter()
         try:
             raw_output = self._runtime_runner(model, input_array)
         except Exception as exc:
             raise LaneRuntimeError(f"Lane inference failed: {exc}") from exc
         inference_ms = (time.perf_counter() - started) * 1000.0
+        postprocessing_started = time.perf_counter()
         try:
             output = self._extract_output(raw_output, config.output_path)
             score_map = self._score_map(output, config)
@@ -222,12 +258,21 @@ class LaneDetector:
             raise
         except Exception as exc:
             raise LaneContractError(f"Lane output postprocessing failed: {exc}") from exc
-        return LanePrediction(mask=mask, inference_ms=inference_ms)
+        postprocessing_ms = (time.perf_counter() - postprocessing_started) * 1000.0
+        return LanePrediction(
+            mask=mask,
+            inference_ms=inference_ms,
+            preprocessing_ms=preprocessing_ms,
+            postprocessing_ms=postprocessing_ms,
+        )
 
-    def close(self) -> None:
+    def unload(self) -> None:
         with self._lock:
             self._model = None
             self._config = None
+
+    def close(self) -> None:
+        self.unload()
 
     def _resolve_contract(self) -> tuple[Path, LaneDeploymentConfig, str]:
         try:
@@ -292,6 +337,8 @@ class LaneDetector:
                 [config.input_width, config.input_height] if config is not None else None
             ),
             "threshold": config.threshold if config is not None else None,
+            "model_load_ms": self._model_load_ms,
+            "warmup_ms": self._warmup_ms,
             "error": error,
         }
 

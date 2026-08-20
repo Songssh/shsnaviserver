@@ -37,7 +37,12 @@ from shsnavi_server.core.message_store import MessageStore
 from shsnavi_server.logging_setup import configure_logging, shutdown_logging
 from shsnavi_server.model_registry import ModelDownloadManager, ModelRegistry
 from shsnavi_server.model_registry.router import router as model_registry_router
-from shsnavi_server.perception import LaneDetector, LaneOverlayRenderer
+from shsnavi_server.perception import (
+    LaneCorrectionConfig,
+    LaneDetector,
+    LaneOverlayRenderer,
+    PolynomialLaneCorrector,
+)
 from shsnavi_server.voice_registry import VoiceProfileRegistry
 from shsnavi_server.voice_registry.router import router as voice_registry_router
 from shsnavi_server.voice import (
@@ -113,7 +118,8 @@ class CameraSettingsRequest(BaseModel):
 
 
 class LaneDetectionSettingsRequest(BaseModel):
-    enabled: bool
+    enabled: bool | None = None
+    correction_enabled: bool | None = None
 
 
 def create_app(
@@ -200,7 +206,11 @@ def create_app(
         renderer=LaneOverlayRenderer(
             opacity=(lane_settings.overlay_opacity if lane_settings is not None else 0.45)
         ),
+        corrector=PolynomialLaneCorrector(LaneCorrectionConfig()),
         enabled=lane_settings.enabled if lane_settings is not None else False,
+        correction_enabled=(
+            lane_settings.correction_enabled if lane_settings is not None else False
+        ),
     )
     application.state.model_download_manager = ModelDownloadManager(
         registry=application.state.model_registry,
@@ -547,10 +557,19 @@ def create_app(
         request: Request,
         settings: LaneDetectionSettingsRequest,
     ) -> dict[str, Any]:
+        if settings.enabled is None and settings.correction_enabled is None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "lane_settings_empty",
+                    "message": "At least one lane setting must be provided",
+                },
+            )
         try:
             return await run_in_threadpool(
-                request.app.state.lane_detection.set_enabled,
-                settings.enabled,
+                request.app.state.lane_detection.update_settings,
+                enabled=settings.enabled,
+                correction_enabled=settings.correction_enabled,
             )
         except RuntimeError as exc:
             raise HTTPException(

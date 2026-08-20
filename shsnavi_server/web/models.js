@@ -7,6 +7,7 @@ const state = {
   voicesAvailable: false,
   ollama: null,
   ttsSettings: null,
+  laneStatus: null,
   refreshTimer: null,
 };
 
@@ -72,6 +73,11 @@ function modelDisplayStatus(model) {
   return ["available", "missing", "invalid"].includes(model.status) ? model.status : "invalid";
 }
 
+function registryStatusLabel(status) {
+  if (status === "available") return "FILES AVAILABLE";
+  return String(status || "invalid").replace("_", " ").toUpperCase();
+}
+
 function downloadMessage(job) {
   if (!job) return "";
   if (job.progress !== null && job.progress !== undefined && Number.isFinite(Number(job.progress))) {
@@ -115,7 +121,7 @@ function createModelCard(model) {
   title.append(textElement("h3", "", display(model.name)));
   title.append(textElement("code", "model-id", display(model.id)));
   heading.append(title);
-  heading.append(textElement("span", `status-badge ${status}`, status.replace("_", " ").toUpperCase()));
+  heading.append(textElement("span", `status-badge ${status}`, registryStatusLabel(status)));
   card.append(heading);
 
   card.append(textElement(
@@ -131,6 +137,21 @@ function createModelCard(model) {
   addFact(facts, "Runtime", model.runtime);
   addFact(facts, "Version", model.version);
   addFact(facts, "Entrypoint", model.entrypoint);
+  addFact(
+    facts,
+    "Registry",
+    model.available ? "Manifest + entrypoint ready" : registryStatusLabel(status),
+  );
+  let deploymentError = null;
+  if (String(model.type || "").toLowerCase() === "lane") {
+    const selected = state.laneStatus?.model_id === model.id;
+    if (!selected) addFact(facts, "Deployment", "Not selected / not checked");
+    else if (state.laneStatus?.available === true) addFact(facts, "Deployment", "Valid contract");
+    else {
+      addFact(facts, "Deployment", "Invalid or missing contract");
+      deploymentError = state.laneStatus?.model_error || state.laneStatus?.error;
+    }
+  }
   card.append(facts);
 
   const activeDownload = model.download_job && ["queued", "downloading"].includes(model.download_job.status);
@@ -138,6 +159,9 @@ function createModelCard(model) {
     card.append(textElement("p", "model-download-message", downloadMessage(model.download_job)));
   } else if (model.error) {
     card.append(textElement("p", "model-error", model.error));
+  }
+  if (deploymentError && deploymentError !== model.error) {
+    card.append(textElement("p", "model-error", deploymentError));
   }
 
   const downloadControl = createDownloadControl(model);
@@ -178,11 +202,12 @@ function createModelCard(model) {
   return card;
 }
 
-function renderModels(models, voices = [], voicesAvailable = false, ttsSettings = null) {
+function renderModels(models, voices = [], voicesAvailable = false, ttsSettings = null, laneStatus = null) {
   state.models = Array.isArray(models) ? models : [];
   state.voices = Array.isArray(voices) ? voices : [];
   state.voicesAvailable = voicesAvailable;
   state.ttsSettings = ttsSettings;
+  state.laneStatus = laneStatus;
   const available = state.models.filter((model) => model.available === true && model.status === "available").length;
   const errors = state.models.length - available;
   $("model-count").textContent = String(state.models.length);
@@ -320,11 +345,12 @@ async function loadModels() {
   $("registry-feedback").textContent = "Refreshing model registry…";
   setRegistryState("", "REFRESHING");
   try {
-    const [modelResult, voiceResult, ollamaResult, ttsSettingsResult] = await Promise.allSettled([
+    const [modelResult, voiceResult, ollamaResult, ttsSettingsResult, laneStatusResult] = await Promise.allSettled([
       apiRequest("/api/models"),
       apiRequest("/api/voices"),
       apiRequest("/api/ollama/status"),
       apiRequest("/api/tts/settings"),
+      apiRequest("/api/perception/lane/status"),
     ]);
     if (modelResult.status === "rejected") throw modelResult.reason;
     const payload = modelResult.value;
@@ -335,6 +361,7 @@ async function loadModels() {
       voices,
       voiceResult.status === "fulfilled",
       ttsSettingsResult.status === "fulfilled" ? ttsSettingsResult.value : null,
+      laneStatusResult.status === "fulfilled" ? laneStatusResult.value : null,
     );
     renderOllama(ollamaResult.status === "fulfilled" ? ollamaResult.value : {
       online: false,

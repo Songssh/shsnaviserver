@@ -128,6 +128,14 @@
               </label>
               <label class="display-toggle">
                 <span class="display-toggle-copy">
+                  <strong>Lane Correction</strong>
+                  <small>Spatial fit and temporal stabilization</small>
+                </span>
+                <input id="lane-correction-enabled" type="checkbox" role="switch">
+                <span class="toggle-track" aria-hidden="true"><span></span></span>
+              </label>
+              <label class="display-toggle">
+                <span class="display-toggle-copy">
                   <strong>Lane Overlay</strong>
                   <small>Only for this browser view</small>
                 </span>
@@ -137,7 +145,14 @@
               <dl class="lane-metrics">
                 <div><dt>Model</dt><dd id="lane-model">—</dd></div>
                 <div><dt>Status</dt><dd id="lane-status">Disabled</dd></div>
+                <div><dt>Model Load</dt><dd id="lane-model-load">—</dd></div>
+                <div><dt>Warm-up</dt><dd id="lane-warmup">—</dd></div>
+                <div><dt>Preprocess</dt><dd id="lane-preprocessing">—</dd></div>
                 <div><dt>Inference</dt><dd id="lane-inference">—</dd></div>
+                <div><dt>Postprocess</dt><dd id="lane-postprocessing">—</dd></div>
+                <div><dt>Correction</dt><dd id="lane-correction-time">—</dd></div>
+                <div><dt>Tracks</dt><dd id="lane-tracks">0</dd></div>
+                <div><dt>Overlay / JPEG</dt><dd id="lane-overlay-time">—</dd></div>
                 <div><dt>Processing</dt><dd id="lane-processing">—</dd></div>
                 <div><dt>Inference FPS</dt><dd id="lane-fps">—</dd></div>
               </dl>

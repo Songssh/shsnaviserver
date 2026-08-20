@@ -43,9 +43,10 @@ runtime/
 *.pid
 *.tmp
 
-# Installed/downloaded model payloads; keep registry manifests
+# Installed/downloaded model payloads; keep registry and deployment metadata
 model_data/*/*/*
 !model_data/*/*/model.json
+!model_data/*/*/deployment.json
 
 # Local voice references; keep profile manifests
 voice_data/**

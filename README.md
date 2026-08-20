@@ -2,7 +2,7 @@
 
 Windows 10/11 차량용 mini PC에서 SHSNavi Android 앱과 양방향 통신하는 FastAPI 서버다. Protocol v1 envelope를 유지하면서 managed command lifecycle, server-side navigation state, typed navigation services, PC camera preview, 임의 JSON 송신, capabilities, 양방향 Debug/Capture를 제공한다.
 
-이번 버전에는 optional Qwen3-TTS online voice pipeline, 로컬 Ollama phrase generation, 독립적인 binary lane perception pipeline이 포함된다. STT, server-side TTS cache, lane geometry/LDW, object detection, Android client 구현, DB, 인증, TLS 또는 cloud LLM 기능은 포함되지 않는다.
+이번 버전에는 optional Qwen3-TTS online voice pipeline, 로컬 Ollama phrase generation, 독립적인 lane perception/correction pipeline이 포함된다. STT, server-side TTS cache, lane semantics/LDW, object detection, Android client 구현, DB, 인증, TLS 또는 cloud LLM 기능은 포함되지 않는다.
 
 ## Install and run
 
@@ -69,6 +69,8 @@ All traffic     -> MessageStore -> /ws/debug + /api/debug/logs
 
 PC camera -> CameraManager capture thread -> latest raw BGR frame -> LaneDetectionService
                                       |                              -> LaneDetector
+                                      |                              -> optional LaneCorrectionProcessor
+                                      |                              -> LaneOverlayRenderer
                                       |                              -> matching-frame overlay JPEG
                                       |                              -> /api/perception/lane/stream
                                       +----> latest original JPEG -> /api/camera/stream
@@ -89,7 +91,7 @@ shsnavi_server/command/models.py       PendingCommand and CommandState
 shsnavi_server/services/               typed PlacesService / NavigationService
 shsnavi_server/services/camera.py      one-camera capture, raw/JPEG fan-out
 shsnavi_server/services/lane_detection.py latest-only lane worker/result/overlay cache
-shsnavi_server/perception/             strict model contract, detector and overlay renderer
+shsnavi_server/perception/             detector, replaceable lane correction and renderer
 shsnavi_server/state/                  session-scoped authoritative navigation state
 shsnavi_server/core/connection_state.py device, health and capabilities
 shsnavi_server/core/message_store.py   bounded bidirectional event buffer
@@ -153,6 +155,7 @@ tts:
 
 lane_detection:
   enabled: false
+  correction_enabled: false
   model_id: "shslane_tiny_v0"
   device: "cpu"
   overlay_opacity: 0.45
@@ -526,26 +529,39 @@ building a backlog queue.
 
 ## Lane perception and Camera View overlay
 
-`LaneDetectionService` owns one dedicated inference thread. Detection is server-global
-and disabled by default. Enabling it lazy-loads the model once; inference never runs on
+`LaneDetectionService` owns one dedicated inference thread. Detection and correction are server-global
+and disabled by default. Enabling it lazy-loads and warms the model once; inference never runs on
 the camera capture thread or FastAPI's shared request thread pool. If inference is slower
 than capture, intermediate sequences are skipped. Camera generation changes invalidate
 an in-flight result, and overlay rendering always combines the retained source frame with
-its own mask before one shared JPEG encode.
+its own mask or corrected geometry before one shared JPEG encode. Disabling detection unloads the runtime while
+leaving the camera and raw MJPEG stream untouched. Status separates model load, warm-up,
+preprocess, inference, postprocess, correction, overlay/JPEG, total processing, track count,
+and steady-state FPS.
+
+Correction is an optional layer between inference and rendering. `LaneCorrectionProcessor`
+defines the replaceable `reset()` / `process(observation, frame_metadata)` contract, while
+`PolynomialLaneCorrector` performs conservative morphology and component cleanup, sampled
+center extraction, robust quadratic fitting, and short geometry-space tracking. It retains
+track geometry, timestamps, confidence, age, matches, and misses—not binary-mask history.
+Camera generation changes, detection OFF, and correction toggles clear temporal state.
+Correction OFF retains the original boolean-mask render path exactly.
 
 ```text
 GET /api/perception/lane/status
 PUT /api/perception/lane/settings   {"enabled": true}
+PUT /api/perception/lane/settings   {"correction_enabled": true}
 GET /api/perception/lane/stream
 ```
 
-`/camera/view` stores only the Lane Overlay choice in browser `localStorage`. Overlay OFF
+`/camera/view` exposes Lane Detection and Lane Correction through the perception settings
+API and stores only the Lane Overlay choice in browser `localStorage`. Overlay OFF
 uses `/api/camera/stream`; Overlay ON switches to the lane stream only while a current
 overlay is available, otherwise the view clearly falls back to the original stream.
 
-The generic registry manifest is present at
-`model_data/lane/shslane_tiny_v0/model.json`, but the production artifact and deployment
-contract are intentionally not fabricated. Install both files beside that manifest:
+The generic registry manifest and strict runtime contract are present at
+`model_data/lane/shslane_tiny_v0/model.json` and `deployment.json`. Install the production
+TorchScript artifact beside them:
 
 ```text
 model_data/lane/shslane_tiny_v0/
@@ -554,7 +570,7 @@ model_data/lane/shslane_tiny_v0/
   deployment.json
 ```
 
-The supported `deployment.json` is strict and must explicitly provide all inference
+The supported `deployment.json` is strict and explicitly provides all inference
 choices: `model`, `runtime`, input width/height/channels/color/dtype/layout/range,
 `normalization`, `resize_mode` (and `letterbox_color` when applicable), `output_type`,
 `activation`, `output_path`, `output_layout`, `output_channel` when applicable, output
@@ -587,6 +603,10 @@ model_data/<type>/<model-id>/model.json
 
 Broken JSON, invalid manifests, and missing entrypoints remain visible as `invalid`
 or `missing` records without preventing valid models from being discovered.
+The registry's `available` status means that the manifest and representative entrypoint
+file are present; it deliberately does not import a model runtime. The Models page labels
+that state as `FILES AVAILABLE` and separately shows the configured lane model's deployment
+contract result from `/api/perception/lane/status`.
 
 The repository represents Qwen3-TTS 0.6B Base and 1.7B Base as independent `tts`
 models. Their representative entrypoint is `model.safetensors`, and each manifest

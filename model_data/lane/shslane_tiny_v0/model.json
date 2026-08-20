@@ -5,5 +5,93 @@
   "version": "v0",
   "runtime": "torchscript",
   "entrypoint": "shslane_tiny_v0.pt",
-  "description": "SHSNavi CPU-targeted binary lane segmentation model."
+  "description": "SHSNavi CPU-targeted binary lane segmentation model.",
+  "metadata": {
+    "parameters": 97713,
+    "training": {
+      "lane_line_width": 8
+    },
+    "evaluation": {
+      "validation_dice": 0.7330406480741719,
+      "threshold_results": [
+        {
+          "threshold": 0.25,
+          "dice": 0.7312130567560523,
+          "iou": 0.576308781115399,
+          "precision": 0.7053719201141891,
+          "recall": 0.7590195623235962
+        },
+        {
+          "threshold": 0.3,
+          "dice": 0.732068798781432,
+          "iou": 0.5773726508803194,
+          "precision": 0.7129042063842974,
+          "recall": 0.752292236873233
+        },
+        {
+          "threshold": 0.35,
+          "dice": 0.7326118950419945,
+          "iou": 0.5780485805224356,
+          "precision": 0.7196205656100032,
+          "recall": 0.746080913852704
+        },
+        {
+          "threshold": 0.4,
+          "dice": 0.7329174721942021,
+          "iou": 0.5784291520958723,
+          "precision": 0.7257775270027707,
+          "recall": 0.7401992936766135
+        },
+        {
+          "threshold": 0.45,
+          "dice": 0.7330406480741719,
+          "iou": 0.5785826095840575,
+          "precision": 0.7316316724508531,
+          "recall": 0.7344550609765895
+        },
+        {
+          "threshold": 0.5,
+          "dice": 0.7329877553109121,
+          "iou": 0.5785167099871084,
+          "precision": 0.7373060836594842,
+          "recall": 0.7287197164604216
+        },
+        {
+          "threshold": 0.55,
+          "dice": 0.7327598967583099,
+          "iou": 0.5782328815603039,
+          "precision": 0.7429299977041485,
+          "recall": 0.7228644763056231
+        },
+        {
+          "threshold": 0.6,
+          "dice": 0.732335122389117,
+          "iou": 0.5777040409680827,
+          "precision": 0.7486195375374226,
+          "recall": 0.7167444763056283
+        },
+        {
+          "threshold": 0.65,
+          "dice": 0.731685283699249,
+          "iou": 0.5768956823535939,
+          "precision": 0.7545241233943566,
+          "recall": 0.710188449279366
+        },
+        {
+          "threshold": 0.7,
+          "dice": 0.7307644461007143,
+          "iou": 0.5757516354456146,
+          "precision": 0.760831632106912,
+          "recall": 0.702983356848622
+        },
+        {
+          "threshold": 0.75,
+          "dice": 0.7294404691500672,
+          "iou": 0.5741095626355104,
+          "precision": 0.7677981978977351,
+          "recall": 0.6947329408314862
+        }
+      ]
+    }
+  }
 }

@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from shsnavi_server.app import create_app
 from shsnavi_server.config import (
@@ -26,6 +27,9 @@ from shsnavi_server.config import (
 from shsnavi_server.model_registry import ModelRegistry
 from shsnavi_server.perception import (
     LaneContractError,
+    LaneCorrectionResult,
+    LaneCurve,
+    LaneDeploymentConfig,
     LaneDetector,
     LaneModelMissingError,
     LaneOverlayRenderer,
@@ -143,6 +147,7 @@ class FakeLaneDetector:
         self.errors: set[int] = set()
         self.blocks: dict[int, tuple[threading.Event, threading.Event]] = {}
         self.closed = False
+        self.unload_calls = 0
         self._lock = threading.Lock()
 
     def ensure_loaded(self) -> None:
@@ -181,14 +186,55 @@ class FakeLaneDetector:
     def close(self) -> None:
         self.closed = True
 
+    def unload(self) -> None:
+        self.unload_calls += 1
+
 
 class RecordingEncoder:
     def __init__(self) -> None:
         self.calls = 0
+        self.frames: list[np.ndarray] = []
 
     def __call__(self, frame: np.ndarray) -> bytes:
         self.calls += 1
+        self.frames.append(frame.copy())
         return b"\xff\xd8lane-overlay\xff\xd9"
+
+
+class RecordingCorrector:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.reset_calls = 0
+        self.observations: list[np.ndarray] = []
+
+    def process(self, observation: Any, frame_metadata: Any) -> LaneCorrectionResult:
+        self.calls += 1
+        self.observations.append(observation.mask.copy())
+        points = np.asarray(
+            [[1, frame_metadata.height - 1], [frame_metadata.width // 2, 0]],
+            dtype=np.int32,
+        )
+        curve = LaneCurve(
+            track_id=7,
+            points=points,
+            coefficients=(0.0, 0.0, 0.5),
+            confidence=0.8,
+            age=self.calls,
+            matched_frames=self.calls,
+            missed_frames=0,
+        )
+        return LaneCorrectionResult(
+            source_sequence=frame_metadata.source_sequence,
+            camera_generation=frame_metadata.camera_generation,
+            captured_monotonic=frame_metadata.captured_monotonic,
+            curves=(curve,),
+            candidate_count=1,
+            processing_width=frame_metadata.width,
+            processing_height=frame_metadata.height,
+        )
+
+    def reset(self) -> None:
+        self.reset_calls += 1
 
 
 def make_service(
@@ -197,12 +243,16 @@ def make_service(
     *,
     enabled: bool = True,
     encoder: RecordingEncoder | None = None,
+    corrector: RecordingCorrector | None = None,
+    correction_enabled: bool = False,
 ) -> LaneDetectionService:
     return LaneDetectionService(
         camera=camera,
         detector=detector,
         renderer=LaneOverlayRenderer(opacity=0.5),
+        corrector=corrector,
         enabled=enabled,
+        correction_enabled=correction_enabled,
         jpeg_encoder=encoder or RecordingEncoder(),
         frame_wait_timeout_seconds=0.02,
         thread_join_timeout_seconds=0.5,
@@ -267,9 +317,80 @@ def test_service_is_latest_only_and_enable_disable_controls_inference() -> None:
         assert detector.detected_values == [100, 103]
         assert service.status()["state"] == "disabled"
         assert service.status()["overlay_available"] is False
+        assert detector.unload_calls == 1
     finally:
         service.close()
     assert detector.closed is True
+
+
+def test_correction_is_optional_and_raw_mask_remains_available() -> None:
+    camera = FakeCameraSource()
+    detector = FakeLaneDetector()
+    corrector = RecordingCorrector()
+    encoder = RecordingEncoder()
+    service = make_service(
+        camera,
+        detector,
+        encoder=encoder,
+        corrector=corrector,
+        correction_enabled=True,
+    )
+    service.start()
+    try:
+        camera.publish(105, size=(60, 80))
+        wait_until(
+            lambda: service.latest_result() is not None,
+            message="corrected result was not published",
+        )
+        result = service.latest_result()
+        assert result is not None
+        assert result.correction is not None
+        assert result.correction.curves[0].track_id == 7
+        assert np.array_equal(result.mask, corrector.observations[0])
+        assert service.status()["correction_enabled"] is True
+        assert service.status()["correction_ms"] is not None
+        assert service.status()["tracks"] == 1
+        initial_generation = camera.status()["generation"]
+        initial_load_calls = detector.load_calls
+
+        service.set_correction_enabled(False)
+        assert corrector.reset_calls == 1
+        camera.publish(106, size=(60, 80))
+        wait_until(
+            lambda: service.latest_result() is not None
+            and service.latest_result().source_sequence == 2,
+            message="raw path did not resume after correction was disabled",
+        )
+        result = service.latest_result()
+        assert result is not None
+        assert result.correction is None
+        assert result.correction_ms is None
+        assert corrector.calls == 1
+        expected_raw_overlay = LaneOverlayRenderer(opacity=0.5).render(
+            np.full((60, 80, 3), 106, dtype=np.uint8),
+            result.mask,
+        )
+        assert np.array_equal(encoder.frames[-1], expected_raw_overlay)
+        assert detector.load_calls == initial_load_calls
+        assert camera.status()["generation"] == initial_generation
+
+        service.set_correction_enabled(True)
+        assert corrector.reset_calls == 2
+        camera.publish(107, size=(60, 80))
+        wait_until(
+            lambda: service.latest_result() is not None
+            and service.latest_result().source_sequence == 3,
+            message="worker did not resume corrected processing after runtime toggle",
+        )
+        assert service.latest_result().correction is not None
+        assert detector.load_calls == initial_load_calls
+        assert camera.status()["generation"] == initial_generation
+
+        service.set_enabled(False)
+        assert corrector.reset_calls == 3
+    finally:
+        service.close()
+    assert corrector.reset_calls == 4
 
 
 def test_service_drops_result_from_previous_camera_generation() -> None:
@@ -420,6 +541,60 @@ def deployment_contract(**overrides: Any) -> dict[str, Any]:
     return contract
 
 
+def test_deployment_contract_requires_canonical_runtime_only_metadata() -> None:
+    config = LaneDeploymentConfig.model_validate(deployment_contract())
+
+    assert config.input_range == (0.0, 1.0)
+    assert config.normalization.type == "none"
+
+    with pytest.raises(ValidationError, match="input_range"):
+        LaneDeploymentConfig.model_validate(
+            deployment_contract(input_range="0.0-1.0")
+        )
+    with pytest.raises(ValidationError, match="parameters"):
+        LaneDeploymentConfig.model_validate(deployment_contract(parameters=97_713))
+    with pytest.raises(ValidationError, match="logit output requires sigmoid"):
+        LaneDeploymentConfig.model_validate(
+            deployment_contract(output_type="logits", activation="none")
+        )
+
+
+def test_repository_shslane_metadata_separates_runtime_and_evaluation() -> None:
+    model_dir = (
+        Path(__file__).resolve().parents[1]
+        / "model_data"
+        / "lane"
+        / "shslane_tiny_v0"
+    )
+    deployment = json.loads(
+        (model_dir / "deployment.json").read_text(encoding="utf-8")
+    )
+    manifest = json.loads((model_dir / "model.json").read_text(encoding="utf-8"))
+
+    config = LaneDeploymentConfig.model_validate(deployment)
+
+    assert config.input_color == "RGB"
+    assert config.input_layout == "NCHW"
+    assert config.input_range == (0.0, 1.0)
+    assert config.normalization.type == "none"
+    assert config.output_type == "logits"
+    assert config.activation == "sigmoid"
+    assert config.output_layout == "NCHW"
+    assert (config.output_width, config.output_height) == (512, 288)
+    assert config.threshold == pytest.approx(0.45)
+    assert not {
+        "parameters",
+        "validation_dice",
+        "line_width",
+        "threshold_results",
+    }.intersection(deployment)
+    assert manifest["metadata"]["parameters"] == 97_713
+    assert manifest["metadata"]["training"]["lane_line_width"] == 8
+    assert manifest["metadata"]["evaluation"]["validation_dice"] == pytest.approx(
+        0.7330406480741719
+    )
+
+
 def create_lane_artifact(root: Path, *, include_deployment: bool = True) -> Path:
     model_dir = root / "lane" / "shslane_tiny_v0"
     model_dir.mkdir(parents=True)
@@ -472,9 +647,11 @@ def test_detector_uses_strict_contract_and_loads_runtime_once(tmp_path: Path) ->
     second = detector.detect(frame)
 
     assert loaded == [(model_dir / "shslane_tiny_v0.pt", "cpu")]
-    assert len(inputs) == 2
+    assert len(inputs) == 3
     assert inputs[0].shape == (1, 3, 2, 2)
-    assert inputs[0][0, :, 0, 0] == pytest.approx(
+    assert inputs[1].dtype == np.float32
+    assert np.count_nonzero(inputs[0]) == 0
+    assert inputs[1][0, :, 0, 0] == pytest.approx(
         np.asarray([30, 20, 10], dtype=np.float32) / 255.0
     )
     assert first.mask.shape == frame.shape[:2]
@@ -482,6 +659,48 @@ def test_detector_uses_strict_contract_and_loads_runtime_once(tmp_path: Path) ->
     assert first.mask[0, 0] == np.bool_(False)
     assert first.mask[0, -1] == np.bool_(True)
     assert np.array_equal(first.mask, second.mask)
+    assert first.preprocessing_ms >= 0
+    assert first.inference_ms >= 0
+    assert first.postprocessing_ms >= 0
+    description = detector.describe()
+    assert description["model_load_ms"] is not None
+    assert description["warmup_ms"] is not None
+
+
+def test_real_torchscript_fixture_loads_warms_and_applies_logit_threshold(
+    tmp_path: Path,
+) -> None:
+    torch = pytest.importorskip("torch")
+    model_root = tmp_path / "model_data"
+    model_dir = create_lane_artifact(model_root)
+    (model_dir / "deployment.json").write_text(
+        json.dumps(
+            deployment_contract(output_type="logits", activation="sigmoid")
+        ),
+        encoding="utf-8",
+    )
+
+    class TinyLane(torch.nn.Module):
+        def forward(self, value: Any) -> Any:
+            return value[:, :1] * 20.0 - 10.0
+
+    traced = torch.jit.trace(TinyLane().eval(), torch.zeros(1, 3, 2, 2))
+    traced.save(str(model_dir / "shslane_tiny_v0.pt"))
+    detector = LaneDetector(
+        model_registry=ModelRegistry(root_directory=model_root),
+        model_id="shslane_tiny_v0",
+    )
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+    frame[:, :] = [0, 0, 255]
+
+    prediction = detector.detect(frame)
+
+    assert prediction.mask.shape == (4, 4)
+    assert prediction.mask.all()
+    description = detector.describe()
+    assert description["loaded"] is True
+    assert description["model_load_ms"] >= 0
+    assert description["warmup_ms"] >= 0
 
 
 def test_detector_rejects_missing_or_mismatched_deployment_contract(
@@ -524,7 +743,14 @@ def test_lane_api_ui_and_fake_detector_end_to_end(tmp_path: Path) -> None:
     camera = FakeCameraSource()
     detector = FakeLaneDetector()
     encoder = RecordingEncoder()
-    service = make_service(camera, detector, enabled=False, encoder=encoder)
+    corrector = RecordingCorrector()
+    service = make_service(
+        camera,
+        detector,
+        enabled=False,
+        encoder=encoder,
+        corrector=corrector,
+    )
     application = create_app(
         app_settings(tmp_path),
         camera_manager=camera,  # type: ignore[arg-type]
@@ -542,10 +768,30 @@ def test_lane_api_ui_and_fake_detector_end_to_end(tmp_path: Path) -> None:
         view = client.get("/camera/view")
         script = client.get("/static/camera-view.js")
         assert 'id="lane-detection-enabled"' in view.text
+        assert 'id="lane-correction-enabled"' in view.text
         assert 'id="lane-overlay-enabled"' in view.text
+        assert 'id="lane-model-load"' in view.text
+        assert 'id="lane-postprocessing"' in view.text
+        assert 'id="lane-correction-time"' in view.text
+        assert 'id="lane-tracks"' in view.text
+        assert 'id="lane-overlay-time"' in view.text
         assert 'data-lane-stream-src="/api/perception/lane/stream"' in view.text
         assert "shsnavi.cameraView.laneOverlay" in script.text
         assert "/api/perception/lane/settings" in script.text
+        assert "status?.model_load_ms" in script.text
+        assert "status?.postprocessing_ms" in script.text
+        assert "status?.correction_ms" in script.text
+        assert "status?.tracks" in script.text
+
+        empty = client.put("/api/perception/lane/settings", json={})
+        assert empty.status_code == 422
+
+        corrected = client.put(
+            "/api/perception/lane/settings",
+            json={"correction_enabled": True},
+        )
+        assert corrected.status_code == 200
+        assert corrected.json()["correction_enabled"] is True
 
         enabled = client.put(
             "/api/perception/lane/settings", json={"enabled": True}

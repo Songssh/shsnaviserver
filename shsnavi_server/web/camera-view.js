@@ -27,10 +27,18 @@
   const measuredFps = document.getElementById("camera-measured-fps");
   const showCameraInfoInput = document.getElementById("show-camera-info");
   const laneDetectionInput = document.getElementById("lane-detection-enabled");
+  const laneCorrectionInput = document.getElementById("lane-correction-enabled");
   const laneOverlayInput = document.getElementById("lane-overlay-enabled");
   const laneModel = document.getElementById("lane-model");
   const laneStatus = document.getElementById("lane-status");
+  const laneModelLoad = document.getElementById("lane-model-load");
+  const laneWarmup = document.getElementById("lane-warmup");
+  const lanePreprocessing = document.getElementById("lane-preprocessing");
   const laneInference = document.getElementById("lane-inference");
+  const lanePostprocessing = document.getElementById("lane-postprocessing");
+  const laneCorrectionTime = document.getElementById("lane-correction-time");
+  const laneTracks = document.getElementById("lane-tracks");
+  const laneOverlayTime = document.getElementById("lane-overlay-time");
   const laneProcessing = document.getElementById("lane-processing");
   const laneFps = document.getElementById("lane-fps");
   const laneStatusDetail = document.getElementById("lane-status-detail");
@@ -108,6 +116,7 @@
   }
 
   function formatMilliseconds(value) {
+    if (value === null || value === undefined || value === "") return "—";
     const number = Number(value);
     return Number.isFinite(number) && number >= 0 ? `${number.toFixed(1)} ms` : "—";
   }
@@ -262,11 +271,20 @@
 
     laneDetectionInput.checked = enabled;
     laneDetectionInput.disabled = laneUpdating;
+    laneCorrectionInput.checked = Boolean(status?.correction_enabled);
+    laneCorrectionInput.disabled = laneUpdating || !enabled;
     laneOverlayInput.checked = laneOverlay;
     laneModel.textContent = status?.model || status?.model_id || "—";
     laneStatus.textContent = laneStateLabel(state);
     laneStatus.dataset.state = state;
+    laneModelLoad.textContent = formatMilliseconds(status?.model_load_ms);
+    laneWarmup.textContent = formatMilliseconds(status?.warmup_ms);
+    lanePreprocessing.textContent = formatMilliseconds(status?.preprocessing_ms);
     laneInference.textContent = formatMilliseconds(status?.inference_ms);
+    lanePostprocessing.textContent = formatMilliseconds(status?.postprocessing_ms);
+    laneCorrectionTime.textContent = formatMilliseconds(status?.correction_ms);
+    laneTracks.textContent = String(Math.max(0, Number(status?.tracks) || 0));
+    laneOverlayTime.textContent = formatMilliseconds(status?.overlay_ms);
     laneProcessing.textContent = formatMilliseconds(status?.processing_ms);
     laneFps.textContent = positiveNumber(status?.fps) === null
       ? "—"
@@ -384,7 +402,32 @@
       await refreshLaneStatus();
     } finally {
       laneUpdating = false;
-      laneDetectionInput.disabled = false;
+      renderLaneStatus(latestLaneStatus || { enabled: false, state: "disabled" });
+    }
+  });
+
+  laneCorrectionInput.addEventListener("change", async () => {
+    if (laneUpdating) return;
+    laneUpdating = true;
+    laneCorrectionInput.disabled = true;
+    laneStatusDetail.textContent = laneCorrectionInput.checked
+      ? "Enabling lane correction…"
+      : "Disabling lane correction…";
+    try {
+      const response = await fetch("/api/perception/lane/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ correction_enabled: laneCorrectionInput.checked }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload?.detail?.message || `HTTP ${response.status}`);
+      renderLaneStatus(payload);
+    } catch (error) {
+      laneStatusDetail.textContent = error.message || "Unable to update lane correction";
+      await refreshLaneStatus();
+    } finally {
+      laneUpdating = false;
+      renderLaneStatus(latestLaneStatus || { enabled: false, state: "disabled" });
     }
   });
 
