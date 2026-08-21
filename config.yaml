@@ -20,6 +20,16 @@ logging:
 capture:
   directory: "captures"
 
+recording:
+  output_directory: "recordings"
+  width: 1920
+  height: 1080
+  fps: 30
+  codec: "mp4v"
+  container: "mp4"
+  segment_seconds: 300
+  queue_size: 4
+
 commands:
   ack_timeout_seconds: 3
   result_timeout_seconds: 20

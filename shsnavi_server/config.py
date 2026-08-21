@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,18 @@ class LoggingSettings:
 @dataclass(frozen=True, slots=True)
 class CaptureSettings:
     directory: Path
+
+
+@dataclass(frozen=True, slots=True)
+class RecordingSettings:
+    output_directory: Path
+    width: int = 1920
+    height: int = 1080
+    fps: float = 30.0
+    codec: str = "mp4v"
+    container: str = "mp4"
+    segment_seconds: float = 300.0
+    queue_size: int = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +125,7 @@ class Settings:
     debug: DebugSettings
     logging: LoggingSettings
     capture: CaptureSettings
+    recording: RecordingSettings | None = None
     commands: CommandSettings = field(default_factory=CommandSettings)
     models: ModelRegistrySettings | None = None
     voices: VoiceRegistrySettings | None = None
@@ -243,6 +257,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     debug = _mapping(raw.get("debug"), section="debug")
     logging_config = _mapping(raw.get("logging"), section="logging")
     capture = _mapping(raw.get("capture"), section="capture")
+    recording = _mapping(raw.get("recording"), section="recording")
     commands = _mapping(raw.get("commands"), section="commands")
     models = _mapping(raw.get("models"), section="models")
     voices = _mapping(raw.get("voices"), section="voices")
@@ -279,6 +294,65 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         key="capture.directory",
         default="captures",
     )
+    recording_directory = _string(
+        recording.get("output_directory"),
+        key="recording.output_directory",
+        default="recordings",
+    )
+    recording_width = _integer(
+        recording.get("width"), key="recording.width", default=1920, minimum=2
+    )
+    recording_height = _integer(
+        recording.get("height"), key="recording.height", default=1080, minimum=2
+    )
+    if recording_width > 7680 or recording_width % 2:
+        raise ConfigurationError(
+            "Configuration value 'recording.width' must be even and <= 7680"
+        )
+    if recording_height > 4320 or recording_height % 2:
+        raise ConfigurationError(
+            "Configuration value 'recording.height' must be even and <= 4320"
+        )
+    recording_fps = _number(
+        recording.get("fps"), key="recording.fps", default=30.0, minimum=0.001
+    )
+    if not math.isfinite(recording_fps) or recording_fps > 240.0:
+        raise ConfigurationError(
+            "Configuration value 'recording.fps' must be finite and <= 240"
+        )
+    recording_codec = _string(
+        recording.get("codec"), key="recording.codec", default="mp4v"
+    )
+    if recording_codec != "mp4v":
+        raise ConfigurationError(
+            "Configuration value 'recording.codec' currently supports only 'mp4v'"
+        )
+    recording_container = _string(
+        recording.get("container"), key="recording.container", default="mp4"
+    ).casefold()
+    if recording_container != "mp4":
+        raise ConfigurationError(
+            "Configuration value 'recording.container' currently supports only 'mp4'"
+        )
+    recording_segment_seconds = _number(
+        recording.get("segment_seconds"),
+        key="recording.segment_seconds",
+        default=300.0,
+        minimum=0.001,
+    )
+    if not math.isfinite(recording_segment_seconds):
+        raise ConfigurationError(
+            "Configuration value 'recording.segment_seconds' must be finite"
+        )
+    recording_queue_size = _integer(
+        recording.get("queue_size"),
+        key="recording.queue_size",
+        default=4,
+    )
+    if recording_queue_size > 64:
+        raise ConfigurationError(
+            "Configuration value 'recording.queue_size' must be <= 64"
+        )
     model_directory = _string(
         models.get("directory"),
         key="models.directory",
@@ -352,6 +426,18 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         ),
         capture=CaptureSettings(
             directory=_resolve_directory(capture_directory, project_root=project_root)
+        ),
+        recording=RecordingSettings(
+            output_directory=_resolve_directory(
+                recording_directory, project_root=project_root
+            ),
+            width=recording_width,
+            height=recording_height,
+            fps=recording_fps,
+            codec=recording_codec,
+            container=recording_container,
+            segment_seconds=recording_segment_seconds,
+            queue_size=recording_queue_size,
         ),
         commands=CommandSettings(
             ack_timeout_seconds=_number(

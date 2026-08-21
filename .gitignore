@@ -38,6 +38,7 @@ junit.xml
 # Application runtime data
 logs/
 captures/
+recordings/
 runtime/
 *.log
 *.pid

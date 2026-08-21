@@ -67,13 +67,10 @@ Android telemetry -> NavigationStateStore -> REST/Dashboard/Debug Console
 All traffic     -> MessageStore -> /ws/debug + /api/debug/logs
                          +--> CaptureManager (while recording)
 
-PC camera -> CameraManager capture thread -> latest raw BGR frame -> LaneDetectionService
-                                      |                              -> LaneDetector
-                                      |                              -> optional LaneCorrectionProcessor
-                                      |                              -> LaneOverlayRenderer
-                                      |                              -> matching-frame overlay JPEG
-                                      |                              -> /api/perception/lane/stream
-                                      +----> latest original JPEG -> /api/camera/stream
+PC camera -> CameraManager capture thread -> latest raw BGR CameraFrame
+                                      +----> original JPEG -> /api/camera/stream
+                                      +----> LaneDetectionService -> overlay JPEG stream
+                                      +----> VideoRecordingService -> bounded queue -> MP4 segments
 
 navigation.voice_guide -> TtsCoordinator -> situation -> Ollama phrase (template fallback) + voice profile
                       -> lazy Qwen3-TTS -> temporary WAV -> tts.audio_ready
@@ -91,6 +88,7 @@ shsnavi_server/command/models.py       PendingCommand and CommandState
 shsnavi_server/services/               typed PlacesService / NavigationService
 shsnavi_server/services/camera.py      one-camera capture, raw/JPEG fan-out
 shsnavi_server/services/lane_detection.py latest-only lane worker/result/overlay cache
+shsnavi_server/services/video_recording.py raw frame pump, bounded queue, MP4 sessions
 shsnavi_server/perception/             detector, replaceable lane correction and renderer
 shsnavi_server/state/                  session-scoped authoritative navigation state
 shsnavi_server/core/connection_state.py device, health and capabilities
@@ -132,6 +130,16 @@ logging:
 
 capture:
   directory: "captures"
+
+recording:
+  output_directory: "recordings"
+  width: 1920
+  height: 1080
+  fps: 30
+  codec: "mp4v"
+  container: "mp4"
+  segment_seconds: 300
+  queue_size: 4
 
 commands:
   ack_timeout_seconds: 3
@@ -562,6 +570,57 @@ The lane worker uses `wait_for_frame(after_sequence=..., copy=False)`, which blo
 existing camera `Condition` and always returns only the newest snapshot rather than
 building a backlog queue.
 
+## Raw camera video recording
+
+`VideoRecordingService` is an independent, read-only consumer of
+`CameraManager.wait_for_frame()`. Its only image source is the raw BGR ndarray in
+`CameraFrame.frame`; it never reads either MJPEG endpoint, a lane result, or a rendered
+overlay. Lane detection, correction, overlay display, and browser stream selection therefore
+cannot appear in saved video or change recording behavior. `CameraManager` remains the sole
+owner of the physical `cv2.VideoCapture`.
+
+```text
+CameraManager.wait_for_frame(copy=False)
+  -> timestamp/FPS frame pump
+  -> bounded drop-oldest queue (default 4)
+  -> writer thread: same-aspect downscale only
+  -> OpenCV VideoWriter (mp4v in MP4)
+```
+
+The pump never resizes, encodes, or touches disk. It separately counts intentional FPS skips,
+source sequence gaps from the latest-only camera API, and queue overflow. v1 never duplicates
+or synthesizes frames. The writer permits native resolution or an even-dimension,
+same-aspect-ratio downscale; upscale and aspect changes are rejected.
+
+One REC start/stop interval is a session. Its default five-minute segments are also rotated
+when camera generation changes or the camera disconnects. A disconnect finalizes the current
+segment while recording intent remains active; the first recovered-generation frame starts a
+new segment in the same session. Graceful stop and server shutdown stop the pump, drain the
+small queue, close the writer, rename `.partial.mp4` to `.mp4`, and atomically finalize
+metadata before lane and camera services close.
+
+```text
+recordings/YYYY-MM-DD/drive_YYYYMMDD_HHMMSS_mmm_<uuid>/
+  metadata.json
+  segment_000.mp4
+  segment_001.partial.mp4   # only while active or retained after writer failure
+```
+
+```text
+GET  /api/camera/recording/status
+GET  /api/camera/recording/settings
+PUT  /api/camera/recording/settings
+POST /api/camera/recording/start
+POST /api/camera/recording/stop
+```
+
+Recording settings cannot change during an active session. `/camera/view` exposes a compact
+REC control plus one-second status polling and a separate, non-nested Recording settings form;
+the output directory is read-only. Because `wait_for_frame()` is intentionally latest-only,
+OS scheduling or an overloaded process can still cause source sequence gaps. Those gaps are
+reported in metadata. A non-blocking CameraManager subscriber should only be considered later
+if real-vehicle measurements show that this counter is significant.
+
 ## Lane perception and Camera View overlay
 
 `LaneDetectionService` owns one dedicated inference thread. Detection and correction are server-global
@@ -788,6 +847,11 @@ PUT  /api/camera/settings
 POST /api/camera/select
 POST /api/camera/stop
 GET  /api/camera/stream
+GET  /api/camera/recording/status
+GET  /api/camera/recording/settings
+PUT  /api/camera/recording/settings
+POST /api/camera/recording/start
+POST /api/camera/recording/stop
 GET  /api/perception/lane/status
 PUT  /api/perception/lane/settings
 GET  /api/perception/lane/stream

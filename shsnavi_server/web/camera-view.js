@@ -9,6 +9,9 @@
   const controls = document.getElementById("camera-controls");
   const cameraInfo = document.getElementById("camera-info");
   const settingsToggle = document.getElementById("camera-settings-toggle");
+  const recordingToggle = document.getElementById("recording-toggle");
+  const recordingActionLabel = document.getElementById("recording-action-label");
+  const recordingDuration = document.getElementById("recording-duration");
   const settingsClose = document.getElementById("camera-settings-close");
   const settingsPanel = document.getElementById("camera-settings-panel");
   const settingsForm = document.getElementById("camera-settings-form");
@@ -42,6 +45,21 @@
   const laneProcessing = document.getElementById("lane-processing");
   const laneFps = document.getElementById("lane-fps");
   const laneStatusDetail = document.getElementById("lane-status-detail");
+  const recordingSettingsForm = document.getElementById("recording-settings-form");
+  const recordingWidth = document.getElementById("recording-width");
+  const recordingHeight = document.getElementById("recording-height");
+  const recordingFps = document.getElementById("recording-fps");
+  const recordingSegmentSeconds = document.getElementById("recording-segment-seconds");
+  const recordingQueueSize = document.getElementById("recording-queue-size");
+  const recordingOutputDirectory = document.getElementById("recording-output-directory");
+  const recordingSettingsApply = document.getElementById("recording-settings-apply");
+  const recordingFeedback = document.getElementById("recording-feedback");
+  const recordingStatusLabel = document.getElementById("recording-status");
+  const recordingMode = document.getElementById("recording-mode");
+  const recordingFilename = document.getElementById("recording-filename");
+  const recordingFrames = document.getElementById("recording-frames");
+  const recordingDrops = document.getElementById("recording-drops");
+  const recordingBytes = document.getElementById("recording-bytes");
   const originalStreamPath = preview.dataset.streamSrc;
   const laneStreamPath = preview.dataset.laneStreamSrc;
   const CAMERA_INFO_STORAGE_KEY = "shsnavi.cameraView.showCameraInfo";
@@ -60,6 +78,9 @@
   let laneUpdating = false;
   let activeStreamPath = originalStreamPath;
   let laneStreamFailedUntil = 0;
+  let latestRecordingStatus = null;
+  let recordingUpdating = false;
+  let recordingSettingsUpdating = false;
 
   function readCameraInfoPreference() {
     try {
@@ -119,6 +140,24 @@
     if (value === null || value === undefined || value === "") return "—";
     const number = Number(value);
     return Number.isFinite(number) && number >= 0 ? `${number.toFixed(1)} ms` : "—";
+  }
+
+  function formatDuration(value) {
+    const totalSeconds = Math.max(0, Math.floor(Number(value) || 0));
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    return hours > 0
+      ? `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`
+      : `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+
+  function formatBytes(value) {
+    const bytes = Math.max(0, Number(value) || 0);
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KiB`;
+    if (bytes < 1024 ** 3) return `${(bytes / (1024 ** 2)).toFixed(1)} MiB`;
+    return `${(bytes / (1024 ** 3)).toFixed(2)} GiB`;
   }
 
   function completeSettings(settings) {
@@ -300,6 +339,67 @@
     selectStream(laneOverlay && overlayReady ? laneStreamPath : originalStreamPath);
   }
 
+  function setRecordingSettingsDisabled(disabled) {
+    [recordingWidth, recordingHeight, recordingFps, recordingSegmentSeconds, recordingQueueSize]
+      .forEach((input) => { input.disabled = disabled; });
+    recordingSettingsApply.disabled = disabled || recordingSettingsUpdating;
+    recordingSettingsApply.textContent = recordingSettingsUpdating
+      ? "Saving…"
+      : "Save recording settings";
+  }
+
+  function renderRecordingSettings(settings) {
+    if (!settings) return;
+    recordingWidth.value = String(settings.width ?? "");
+    recordingHeight.value = String(settings.height ?? "");
+    recordingFps.value = formatFps(settings.fps);
+    recordingSegmentSeconds.value = String(settings.segment_seconds ?? 300);
+    recordingQueueSize.value = String(settings.queue_size ?? 4);
+    recordingOutputDirectory.value = String(settings.output_directory || "recordings");
+  }
+
+  function renderRecordingStatus(status) {
+    latestRecordingStatus = status;
+    const state = String(status?.state || "idle");
+    const active = Boolean(status?.recording);
+    const sourceDrops = Math.max(0, Number(status?.frames_dropped_source_gap) || 0);
+    const queueDrops = Math.max(0, Number(status?.frames_dropped_queue) || 0);
+
+    recordingToggle.dataset.state = state;
+    recordingToggle.disabled = recordingUpdating || state === "starting" || state === "stopping";
+    recordingToggle.setAttribute("aria-pressed", String(active));
+    recordingToggle.title = active ? "Stop raw camera recording" : "Start raw camera recording";
+    recordingActionLabel.textContent = {
+      idle: "Start Recording",
+      starting: "Starting…",
+      recording: "REC",
+      waiting_for_camera: "REC",
+      stopping: "Stopping…",
+      error: "REC Error",
+    }[state] || "Start Recording";
+    recordingDuration.textContent = formatDuration(status?.duration_seconds);
+    recordingStatusLabel.textContent = {
+      idle: "Idle",
+      starting: "Starting",
+      recording: "Recording",
+      waiting_for_camera: "Waiting for camera",
+      stopping: "Stopping",
+      error: "Error",
+    }[state] || state;
+    recordingMode.textContent = status?.resolution
+      ? `${status.resolution.width} × ${status.resolution.height} @ ${formatFps(status.fps)} FPS`
+      : "—";
+    recordingFilename.textContent = status?.filename || status?.path || "—";
+    recordingFrames.textContent = `${Math.max(0, Number(status?.frames_written) || 0)} written`;
+    recordingDrops.textContent = `${sourceDrops + queueDrops} (${sourceDrops} source, ${queueDrops} queue)`;
+    recordingBytes.textContent = formatBytes(status?.bytes_written);
+    if (status?.last_error) {
+      recordingFeedback.textContent = status.last_error;
+      recordingFeedback.classList.add("error");
+    }
+    setRecordingSettingsDisabled(active || state === "starting" || state === "stopping");
+  }
+
   async function refreshStatus() {
     try {
       const response = await fetch("/api/camera/status", { cache: "no-store" });
@@ -326,6 +426,26 @@
     }
   }
 
+  async function refreshRecordingStatus() {
+    try {
+      const response = await fetch("/api/camera/recording/status", { cache: "no-store" });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload?.detail?.message || `HTTP ${response.status}`);
+      renderRecordingStatus(payload);
+    } catch (error) {
+      recordingFeedback.textContent = "Unable to load recording status";
+      recordingFeedback.classList.add("error");
+    }
+  }
+
+  async function refreshRecordingSettings() {
+    const response = await fetch("/api/camera/recording/settings", { cache: "no-store" });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload?.detail?.message || `HTTP ${response.status}`);
+    renderRecordingSettings(payload);
+    return payload;
+  }
+
   async function refreshSettings(syncInputs = false) {
     const response = await fetch("/api/camera/settings", { cache: "no-store" });
     const payload = await response.json();
@@ -345,6 +465,10 @@
         feedback.classList.add("error");
       });
       refreshLaneStatus();
+      refreshRecordingSettings().catch((error) => {
+        recordingFeedback.textContent = error.message || "Unable to load recording settings";
+        recordingFeedback.classList.add("error");
+      });
     }
   }
 
@@ -432,6 +556,67 @@
     }
   });
 
+  recordingToggle.addEventListener("click", async () => {
+    if (recordingUpdating) return;
+    recordingUpdating = true;
+    recordingToggle.disabled = true;
+    recordingFeedback.textContent = latestRecordingStatus?.recording
+      ? "Finalizing recording…"
+      : "Starting raw camera recording…";
+    recordingFeedback.classList.remove("error");
+    const action = latestRecordingStatus?.recording ? "stop" : "start";
+    try {
+      const response = await fetch(`/api/camera/recording/${action}`, { method: "POST" });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload?.detail?.message || `HTTP ${response.status}`);
+      renderRecordingStatus(payload);
+      recordingFeedback.textContent = action === "start"
+        ? "Recording started from the raw camera feed."
+        : `Recording finalized${payload.path ? ` in ${payload.path}` : ""}.`;
+    } catch (error) {
+      recordingFeedback.textContent = error.message || `Unable to ${action} recording`;
+      recordingFeedback.classList.add("error");
+    } finally {
+      recordingUpdating = false;
+      await refreshRecordingStatus();
+    }
+  });
+
+  recordingSettingsForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (recordingSettingsUpdating || !recordingSettingsForm.reportValidity()) return;
+    recordingSettingsUpdating = true;
+    setRecordingSettingsDisabled(true);
+    recordingFeedback.textContent = "Saving recording settings…";
+    recordingFeedback.classList.remove("error");
+    const request = {
+      width: Number(recordingWidth.value),
+      height: Number(recordingHeight.value),
+      fps: Number(recordingFps.value),
+      codec: "mp4v",
+      container: "mp4",
+      segment_seconds: Number(recordingSegmentSeconds.value),
+      queue_size: Number(recordingQueueSize.value),
+    };
+    try {
+      const response = await fetch("/api/camera/recording/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(request),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload?.detail?.message || `HTTP ${response.status}`);
+      renderRecordingSettings(payload);
+      recordingFeedback.textContent = "Recording settings saved.";
+    } catch (error) {
+      recordingFeedback.textContent = error.message || "Unable to save recording settings";
+      recordingFeedback.classList.add("error");
+    } finally {
+      recordingSettingsUpdating = false;
+      renderRecordingStatus(latestRecordingStatus || { state: "idle", recording: false });
+    }
+  });
+
   settingsForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (applying || !settingsForm.reportValidity()) return;
@@ -511,6 +696,8 @@
   renderLaneStatus({ enabled: false, state: "disabled" });
   refreshStatus();
   refreshLaneStatus();
+  refreshRecordingStatus();
   window.setInterval(refreshStatus, 1000);
   window.setInterval(refreshLaneStatus, 1000);
+  window.setInterval(refreshRecordingStatus, 1000);
 })();

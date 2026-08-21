@@ -37,6 +37,20 @@ from .ollama_llm import (
 )
 from .ollama_pull import OllamaPullJob, OllamaPullManager
 from .places import PlacesService
+from .video_recording import (
+    OpenCVVideoEncoder,
+    RecordingAlreadyActive,
+    RecordingCameraUnavailable,
+    RecordingEncoderError,
+    RecordingNotActive,
+    RecordingSettingsLocked,
+    TimestampFrameSelector,
+    VideoRecordingError,
+    VideoRecordingService,
+    VideoRecordingSettings,
+    prepare_recording_frame,
+    validate_recording_resolution,
+)
 
 __all__ = [
     "ActiveCameraSettings",
@@ -69,5 +83,17 @@ __all__ = [
     "QwenTtsUnavailableError",
     "TtsSynthesisResult",
     "PlacesService",
+    "OpenCVVideoEncoder",
+    "RecordingAlreadyActive",
+    "RecordingCameraUnavailable",
+    "RecordingEncoderError",
+    "RecordingNotActive",
+    "RecordingSettingsLocked",
+    "TimestampFrameSelector",
+    "VideoRecordingError",
+    "VideoRecordingService",
+    "VideoRecordingSettings",
+    "prepare_recording_frame",
+    "validate_recording_resolution",
     "validate_model_reference",
 ]

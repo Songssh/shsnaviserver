@@ -73,6 +73,14 @@ from shsnavi_server.services import (
     Qwen3TTSService,
     OllamaLlmService,
     OllamaPullManager,
+    RecordingAlreadyActive,
+    RecordingCameraUnavailable,
+    RecordingEncoderError,
+    RecordingNotActive,
+    RecordingSettingsLocked,
+    VideoRecordingError,
+    VideoRecordingService,
+    VideoRecordingSettings,
 )
 from shsnavi_server.services.ollama_router import router as ollama_router
 from shsnavi_server.state import NavigationStateStore
@@ -122,11 +130,22 @@ class LaneDetectionSettingsRequest(BaseModel):
     correction_enabled: bool | None = None
 
 
+class VideoRecordingSettingsRequest(BaseModel):
+    width: int = Field(ge=2, le=MAX_CAMERA_WIDTH, multiple_of=2)
+    height: int = Field(ge=2, le=MAX_CAMERA_HEIGHT, multiple_of=2)
+    fps: float = Field(gt=0, le=MAX_CAMERA_FPS)
+    codec: Literal["mp4v"] = "mp4v"
+    container: Literal["mp4"] = "mp4"
+    segment_seconds: float = Field(default=300.0, gt=0)
+    queue_size: int = Field(default=4, ge=1, le=64)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
     camera_manager: CameraManager | None = None,
     lane_detection_service: LaneDetectionService | None = None,
+    video_recording_service: VideoRecordingService | None = None,
     tts_synthesizer: Any | None = None,
     phrase_generator: PhraseGenerator | OllamaPhraseGenerator | None = None,
     tts_audio_store: TemporaryAudioStore | None = None,
@@ -152,6 +171,7 @@ def create_app(
         try:
             yield
         finally:
+            await run_in_threadpool(application.state.video_recording.close)
             application.state.lane_detection.close()
             await application.state.tts_coordinator.close()
             await application.state.ollama_pull_manager.close()
@@ -185,6 +205,40 @@ def create_app(
         protocol_version=active_settings.protocol.version,
     )
     application.state.camera_manager = camera_manager or CameraManager()
+    recording_config = active_settings.recording
+    application.state.video_recording = (
+        video_recording_service
+        or VideoRecordingService(
+            camera=application.state.camera_manager,
+            output_directory=(
+                recording_config.output_directory
+                if recording_config is not None
+                else (active_settings.project_root / "recordings").resolve()
+            ),
+            project_root=active_settings.project_root,
+            settings=VideoRecordingSettings(
+                width=recording_config.width if recording_config is not None else 1920,
+                height=(
+                    recording_config.height if recording_config is not None else 1080
+                ),
+                fps=recording_config.fps if recording_config is not None else 30.0,
+                codec=(
+                    recording_config.codec if recording_config is not None else "mp4v"
+                ),
+                container=(
+                    recording_config.container if recording_config is not None else "mp4"
+                ),
+                segment_seconds=(
+                    recording_config.segment_seconds
+                    if recording_config is not None
+                    else 300.0
+                ),
+                queue_size=(
+                    recording_config.queue_size if recording_config is not None else 4
+                ),
+            ),
+        )
+    )
     model_directory = (
         active_settings.models.directory
         if active_settings.models is not None
@@ -530,6 +584,92 @@ def create_app(
                     "code": "camera_open_failed",
                     "message": str(exc),
                 },
+            ) from exc
+
+    @application.get("/api/camera/recording/status")
+    async def api_camera_recording_status(request: Request) -> dict[str, Any]:
+        return await run_in_threadpool(request.app.state.video_recording.status)
+
+    @application.get("/api/camera/recording/settings")
+    async def api_camera_recording_settings(request: Request) -> dict[str, Any]:
+        return await run_in_threadpool(request.app.state.video_recording.get_settings)
+
+    @application.put("/api/camera/recording/settings")
+    async def api_camera_recording_settings_update(
+        request: Request,
+        settings: VideoRecordingSettingsRequest,
+    ) -> dict[str, Any]:
+        try:
+            return await run_in_threadpool(
+                request.app.state.video_recording.update_settings,
+                **settings.model_dump(),
+            )
+        except RecordingSettingsLocked as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "recording_settings_locked", "message": str(exc)},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "invalid_recording_settings", "message": str(exc)},
+            ) from exc
+        except VideoRecordingError as exc:
+            logger.exception("Recording settings update failed")
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "code": "recording_settings_update_failed",
+                    "message": str(exc),
+                },
+            ) from exc
+
+    @application.post("/api/camera/recording/start")
+    async def api_camera_recording_start(request: Request) -> dict[str, Any]:
+        try:
+            return await run_in_threadpool(request.app.state.video_recording.start)
+        except RecordingAlreadyActive as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "recording_already_active", "message": str(exc)},
+            ) from exc
+        except RecordingCameraUnavailable as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "recording_camera_unavailable", "message": str(exc)},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "invalid_recording_resolution", "message": str(exc)},
+            ) from exc
+        except RecordingEncoderError as exc:
+            logger.exception("Recording encoder start failed")
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "recording_encoder_unavailable", "message": str(exc)},
+            ) from exc
+        except VideoRecordingError as exc:
+            logger.exception("Recording start failed")
+            raise HTTPException(
+                status_code=500,
+                detail={"code": "recording_start_failed", "message": str(exc)},
+            ) from exc
+
+    @application.post("/api/camera/recording/stop")
+    async def api_camera_recording_stop(request: Request) -> dict[str, Any]:
+        try:
+            return await run_in_threadpool(request.app.state.video_recording.stop)
+        except RecordingNotActive as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "recording_not_active", "message": str(exc)},
+            ) from exc
+        except VideoRecordingError as exc:
+            logger.exception("Recording stop failed")
+            raise HTTPException(
+                status_code=500,
+                detail={"code": "recording_stop_failed", "message": str(exc)},
             ) from exc
 
     @application.post("/api/camera/stop")

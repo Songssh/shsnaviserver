@@ -47,7 +47,7 @@ echo [INFO]  Camera view: http://localhost:%PORT%/camera/view
 echo [INFO]  Stop server with Ctrl+C.
 echo.
 
-"%PYTHON%" -m uvicorn shsnavi_server.app:app --host %HOST% --port %PORT%
+"%PYTHON%" main.py
 
 set "EXIT_CODE=%ERRORLEVEL%"
 

@@ -32,6 +32,17 @@
             <small id="camera-measured-fps">Capture — FPS</small>
           </div>
           <button
+            id="recording-toggle"
+            class="recording-toggle"
+            type="button"
+            aria-pressed="false"
+            title="Start raw camera recording"
+          >
+            <span class="recording-dot" aria-hidden="true"></span>
+            <span id="recording-action-label">Start Recording</span>
+            <small id="recording-duration">00:00</small>
+          </button>
+          <button
             id="camera-settings-toggle"
             class="camera-settings-toggle"
             type="button"
@@ -161,6 +172,54 @@
 
             <p id="camera-settings-feedback" class="settings-feedback" role="status" aria-live="polite"></p>
             <button id="camera-settings-apply" class="apply-button" type="submit">Apply</button>
+          </form>
+
+          <form id="recording-settings-form" class="recording-settings-form">
+            <div class="settings-section-title">Raw Recording</div>
+            <div class="settings-grid">
+              <label>
+                <span>Width</span>
+                <input id="recording-width" type="number" min="2" max="7680" step="2" required>
+              </label>
+              <label>
+                <span>Height</span>
+                <input id="recording-height" type="number" min="2" max="4320" step="2" required>
+              </label>
+            </div>
+            <div class="settings-grid">
+              <label>
+                <span>Frame rate</span>
+                <input id="recording-fps" type="number" min="0.01" max="240" step="0.01" required>
+              </label>
+              <label>
+                <span>Segment seconds</span>
+                <input id="recording-segment-seconds" type="number" min="1" step="1" required>
+              </label>
+            </div>
+            <div class="settings-grid">
+              <label>
+                <span>Codec / container</span>
+                <input id="recording-codec" type="text" value="mp4v / mp4" readonly>
+              </label>
+              <label>
+                <span>Queue size</span>
+                <input id="recording-queue-size" type="number" min="1" max="64" step="1" required>
+              </label>
+            </div>
+            <label>
+              <span>Output directory</span>
+              <input id="recording-output-directory" type="text" readonly>
+            </label>
+            <dl class="recording-metrics">
+              <div><dt>Status</dt><dd id="recording-status">Idle</dd></div>
+              <div><dt>Mode</dt><dd id="recording-mode">—</dd></div>
+              <div><dt>Current file</dt><dd id="recording-filename">—</dd></div>
+              <div><dt>Frames</dt><dd id="recording-frames">0 written</dd></div>
+              <div><dt>Dropped</dt><dd id="recording-drops">0</dd></div>
+              <div><dt>Size</dt><dd id="recording-bytes">0 B</dd></div>
+            </dl>
+            <p id="recording-feedback" class="settings-feedback" role="status" aria-live="polite"></p>
+            <button id="recording-settings-apply" class="apply-button" type="submit">Save recording settings</button>
           </form>
         </section>
       </div>
