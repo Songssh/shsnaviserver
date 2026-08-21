@@ -1,0 +1,172 @@
+{
+  "format_version": 1,
+  "model": "SHSLane-Multi v1",
+  "parameters": 1821847,
+  "artifact_state": {
+    "stage": "intermediate",
+    "epoch": 4,
+    "weights": "ema",
+    "is_best_overall_at_export": true,
+    "is_best_lane_at_export": true,
+    "threshold_calibrated": false,
+    "exported_at_utc": "2026-08-21T01:08:45.390495+00:00"
+  },
+  "input": {
+    "width": 512,
+    "height": 288,
+    "channels": 3,
+    "format": "RGB",
+    "range": "0.0-1.0",
+    "normalization": "none"
+  },
+  "outputs": {
+    "order": [
+      "lane_logits",
+      "lane_color_logits",
+      "lane_type_logits"
+    ],
+    "lane_logits": {
+      "channels": 1,
+      "activation": "sigmoid",
+      "threshold": 0.5,
+      "threshold_calibrated": false
+    },
+    "lane_color_logits": {
+      "channels": 3,
+      "activation": "softmax",
+      "classes": [
+        "blue",
+        "white",
+        "yellow"
+      ],
+      "valid_where": "lane probability is above threshold",
+      "trained": true
+    },
+    "lane_type_logits": {
+      "channels": 2,
+      "activation": "softmax",
+      "classes": [
+        "dotted",
+        "solid"
+      ],
+      "valid_where": "lane probability is above threshold",
+      "trained": true
+    }
+  },
+  "artifacts": {
+    "multi_task_torchscript": "shslane_multi_v1.pt",
+    "lane_only_torchscript": "shslane_multi_v1_lane_only.pt",
+    "resume_checkpoint": "runs\\shslane_multi_v1_full\\checkpoints\\last.pth"
+  },
+  "training_target": {
+    "line_width": 8,
+    "ignore_index": 255
+  },
+  "validation": {
+    "evaluation_threshold": 0.5,
+    "selection_score": 0.8086371983042214,
+    "best_selection_score_seen": 0.8086371983042214,
+    "best_lane_dice_seen": 0.7997440950263109,
+    "checkpoint_metrics": {
+      "loss": {
+        "total": 0.49840875151618286,
+        "lane": 0.23315044330099602,
+        "color": 0.32317973134910294,
+        "type": 0.2459826412647607,
+        "aux_lane": 0.2642059142066072
+      },
+      "lane": {
+        "dice": 0.7997440950263109,
+        "iou": 0.6663113188714886,
+        "precision": 0.7401375744925365,
+        "recall": 0.8697922765819404
+      },
+      "color": {
+        "accuracy": 0.9693686962127686,
+        "macro_iou": 0.8300256729125977,
+        "valid_pixels": 180165056,
+        "per_class": [
+          {
+            "index": 0,
+            "name": "blue",
+            "iou": 0.6665056943893433,
+            "support": 2851611
+          },
+          {
+            "index": 1,
+            "name": "white",
+            "iou": 0.9638300538063049,
+            "support": 147304112
+          },
+          {
+            "index": 2,
+            "name": "yellow",
+            "iou": 0.8597412705421448,
+            "support": 30009334
+          }
+        ]
+      },
+      "type": {
+        "accuracy": 0.9249517321586609,
+        "macro_iou": 0.8583935499191284,
+        "valid_pixels": 180165040,
+        "per_class": [
+          {
+            "index": 0,
+            "name": "dotted",
+            "iou": 0.8416147232055664,
+            "support": 79768696
+          },
+          {
+            "index": 1,
+            "name": "solid",
+            "iou": 0.8751724362373352,
+            "support": 100396344
+          }
+        ]
+      },
+      "probability": {
+        "min": 0.0,
+        "mean": Infinity,
+        "max": 1.0
+      }
+    },
+    "threshold_results": [],
+    "note": "Intermediate bundle. Full threshold calibration is performed after training on the selected best EMA model."
+  },
+  "label_schema": {
+    "version": 1,
+    "train": {
+      "sample_count": 232948,
+      "lane_annotations": 1071980,
+      "color_counts": {
+        "blue": 20169,
+        "white": 855529,
+        "yellow": 196282
+      },
+      "type_counts": {
+        "dotted": 528100,
+        "solid": 543880
+      },
+      "missing_color": 0,
+      "missing_type": 0,
+      "invalid_json_files": 0
+    },
+    "validation": {
+      "sample_count": 41900,
+      "lane_annotations": 192044,
+      "color_counts": {
+        "blue": 3564,
+        "white": 153637,
+        "yellow": 34843
+      },
+      "type_counts": {
+        "dotted": 94364,
+        "solid": 97680
+      },
+      "missing_color": 0,
+      "missing_type": 0,
+      "invalid_json_files": 0
+    }
+  }
+}

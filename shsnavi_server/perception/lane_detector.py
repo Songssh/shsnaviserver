@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -54,11 +55,51 @@ class LaneNormalizationConfig(BaseModel):
         return self
 
 
-class LaneDeploymentConfig(BaseModel):
-    """Strict, artifact-owned contract for one supported binary segmentation model."""
+class LaneAttributeOutputConfig(BaseModel):
+    """Canonical contract for one optional pixel-classification output head."""
 
     model_config = ConfigDict(extra="forbid")
 
+    name: str = Field(min_length=1)
+    channels: int = Field(gt=0, le=255)
+    activation: Literal["none", "softmax"]
+    output_type: Literal["logits", "probability"]
+    output_path: list[str | int]
+    output_layout: Literal["NCHW", "NHWC"]
+    output_width: int = Field(gt=0)
+    output_height: int = Field(gt=0)
+    classes: tuple[str, ...]
+    valid_where: str | None = None
+
+    @model_validator(mode="after")
+    def validate_contract(self) -> "LaneAttributeOutputConfig":
+        if len(self.classes) != self.channels:
+            raise ValueError("classes length must match channels")
+        normalized = [label.strip().casefold() for label in self.classes]
+        if any(not label for label in normalized):
+            raise ValueError("class labels must not be blank")
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("class labels must be unique")
+        if self.output_type == "logits" and self.activation != "softmax":
+            raise ValueError("classification logits require softmax activation")
+        if self.output_type == "probability" and self.activation != "none":
+            raise ValueError("classification probabilities must not apply another activation")
+        return self
+
+
+class LaneDeploymentConfig(BaseModel):
+    """Artifact-owned single- or multi-task lane inference contract.
+
+    The canonical fields retain the original flat SHSLane-Tiny schema. A before
+    validator converts the nested SHSLane-Multi format into the same runtime shape,
+    allowing the inference path to remain model-agnostic.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    format_version: int | None = Field(default=None, ge=1)
+    stage: str | None = None
+    threshold_calibrated: bool | None = None
     model: str = Field(min_length=1)
     runtime: Literal["torchscript"]
     input_width: int = Field(gt=0)
@@ -79,6 +120,150 @@ class LaneDeploymentConfig(BaseModel):
     output_width: int = Field(gt=0)
     output_height: int = Field(gt=0)
     threshold: float
+    outputs_order: tuple[str, ...] = ()
+    lane_output_name: str | None = None
+    lane_output_channels: int | None = Field(default=None, gt=0)
+    color_output: LaneAttributeOutputConfig | None = None
+    type_output: LaneAttributeOutputConfig | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_nested_contract(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping) or "input" not in value or "outputs" not in value:
+            return value
+
+        raw = dict(value)
+        input_config = raw.get("input")
+        outputs_config = raw.get("outputs")
+        if not isinstance(input_config, Mapping):
+            raise ValueError("input must be an object")
+        if not isinstance(outputs_config, Mapping):
+            raise ValueError("outputs must be an object")
+
+        order_value = outputs_config.get("order")
+        if (
+            isinstance(order_value, (str, bytes))
+            or not isinstance(order_value, Sequence)
+            or not order_value
+            or not all(isinstance(name, str) and name.strip() for name in order_value)
+        ):
+            raise ValueError("outputs.order must be a non-empty list of output names")
+        order = tuple(name.strip() for name in order_value)
+        if len(set(order)) != len(order):
+            raise ValueError("outputs.order names must be unique")
+        if "lane_logits" not in order:
+            raise ValueError("outputs.order must contain lane_logits")
+
+        width = input_config.get("width")
+        height = input_config.get("height")
+        channels = input_config.get("channels")
+        input_range = cls._nested_input_range(input_config.get("range"))
+        normalization = input_config.get("normalization", "none")
+        if isinstance(normalization, str):
+            normalization = {"type": normalization.strip().casefold()}
+
+        lane_raw = outputs_config.get("lane_logits")
+        if not isinstance(lane_raw, Mapping):
+            raise ValueError("outputs.lane_logits must be an object")
+        lane_activation = str(lane_raw.get("activation", "")).strip().casefold()
+        lane_width = lane_raw.get("width", outputs_config.get("width", width))
+        lane_height = lane_raw.get("height", outputs_config.get("height", height))
+        lane_layout = str(
+            lane_raw.get("layout", outputs_config.get("layout", "NCHW"))
+        ).upper()
+        lane_channels = lane_raw.get("channels")
+        lane_threshold = lane_raw.get("threshold")
+
+        canonical: dict[str, Any] = {
+            "format_version": raw.get("format_version"),
+            "stage": raw.get("stage"),
+            "threshold_calibrated": raw.get("threshold_calibrated"),
+            "model": raw.get("model"),
+            "runtime": str(raw.get("runtime", "torchscript")).casefold(),
+            "input_width": width,
+            "input_height": height,
+            "input_channels": channels,
+            "input_color": input_config.get("format"),
+            "input_dtype": str(input_config.get("dtype", "float32")).casefold(),
+            "input_layout": str(input_config.get("layout", "NCHW")).upper(),
+            "input_range": input_range,
+            "normalization": normalization,
+            "resize_mode": str(input_config.get("resize_mode", "resize")).casefold(),
+            "letterbox_color": input_config.get("letterbox_color"),
+            "output_type": "logits" if lane_activation == "sigmoid" else "probability",
+            "activation": lane_activation,
+            "output_path": list(lane_raw.get("path", [order.index("lane_logits")])),
+            "output_layout": lane_layout,
+            "output_channel": lane_raw.get("channel", 0),
+            "output_width": lane_width,
+            "output_height": lane_height,
+            "threshold": lane_threshold,
+            "outputs_order": order,
+            "lane_output_name": "lane_logits",
+            "lane_output_channels": lane_channels,
+        }
+        if canonical["resize_mode"] == "resize":
+            canonical["letterbox_color"] = None
+
+        for output_name, field_name in (
+            ("lane_color_logits", "color_output"),
+            ("lane_type_logits", "type_output"),
+        ):
+            output_raw = outputs_config.get(output_name)
+            if output_raw is None:
+                continue
+            if output_name not in order:
+                raise ValueError(f"outputs.order must contain {output_name}")
+            if not isinstance(output_raw, Mapping):
+                raise ValueError(f"outputs.{output_name} must be an object")
+            activation = str(output_raw.get("activation", "")).strip().casefold()
+            canonical[field_name] = {
+                "name": output_name,
+                "channels": output_raw.get("channels"),
+                "activation": activation,
+                "output_type": "logits" if activation == "softmax" else "probability",
+                "output_path": list(output_raw.get("path", [order.index(output_name)])),
+                "output_layout": str(
+                    output_raw.get("layout", outputs_config.get("layout", "NCHW"))
+                ).upper(),
+                "output_width": output_raw.get(
+                    "width", outputs_config.get("width", width)
+                ),
+                "output_height": output_raw.get(
+                    "height", outputs_config.get("height", height)
+                ),
+                "classes": output_raw.get("classes"),
+                "valid_where": output_raw.get("valid_where"),
+            }
+
+        known_outputs = {
+            "order",
+            "width",
+            "height",
+            "layout",
+            "lane_logits",
+            "lane_color_logits",
+            "lane_type_logits",
+        }
+        unknown_ordered = [name for name in order if name not in known_outputs]
+        if unknown_ordered:
+            raise ValueError(
+                "Unsupported outputs in outputs.order: " + ", ".join(unknown_ordered)
+            )
+        return canonical
+
+    @staticmethod
+    def _nested_input_range(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        match = re.fullmatch(
+            r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*-\s*"
+            r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*",
+            value,
+        )
+        if match is None:
+            raise ValueError("input.range must be a numeric 'low-high' string or pair")
+        return [float(match.group(1)), float(match.group(2))]
 
     @model_validator(mode="after")
     def validate_contract(self) -> "LaneDeploymentConfig":
@@ -105,6 +290,17 @@ class LaneDeploymentConfig(BaseModel):
             raise ValueError("output_channel is required for channel-bearing output layouts")
         if not has_channels and self.output_channel is not None:
             raise ValueError("output_channel must be omitted for output_layout NHW or HW")
+        if self.outputs_order:
+            if self.lane_output_name not in self.outputs_order:
+                raise ValueError("lane_output_name must be present in outputs_order")
+            if self.lane_output_channels != 1:
+                raise ValueError("lane_logits must declare exactly one channel")
+            expected_names = {self.lane_output_name}
+            for attribute in (self.color_output, self.type_output):
+                if attribute is not None:
+                    expected_names.add(attribute.name)
+            if expected_names != set(self.outputs_order):
+                raise ValueError("outputs.order must match the declared lane output heads")
         return self
 
 
@@ -114,6 +310,13 @@ class LanePrediction:
     inference_ms: float
     preprocessing_ms: float = 0.0
     postprocessing_ms: float = 0.0
+    lane_probability: np.ndarray | None = None
+    color_map: np.ndarray | None = None
+    color_confidence: np.ndarray | None = None
+    color_classes: tuple[str, ...] = ()
+    type_map: np.ndarray | None = None
+    type_confidence: np.ndarray | None = None
+    type_classes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +329,15 @@ class _ResizeGeometry:
     content_top: int
     content_width: int
     content_height: int
+
+
+@dataclass(frozen=True, slots=True)
+class _DecodedLaneOutputs:
+    lane_probability: np.ndarray
+    color_map: np.ndarray | None = None
+    color_confidence: np.ndarray | None = None
+    type_map: np.ndarray | None = None
+    type_confidence: np.ndarray | None = None
 
 
 RuntimeLoader = Callable[[Path, str], Any]
@@ -212,8 +424,7 @@ class LaneDetector:
                     warmup_output = self._runtime_runner(model, warmup_input)
                 except Exception as exc:
                     raise LaneRuntimeError(f"TorchScript warm-up failed: {exc}") from exc
-                selected = self._extract_output(warmup_output, config.output_path)
-                self._score_map(selected, config)
+                self._decode_outputs(warmup_output, geometry=None, config=config)
                 warmup_ms = (time.perf_counter() - warmup_started) * 1000.0
             except LaneModelMissingError:
                 raise
@@ -251,9 +462,8 @@ class LaneDetector:
         inference_ms = (time.perf_counter() - started) * 1000.0
         postprocessing_started = time.perf_counter()
         try:
-            output = self._extract_output(raw_output, config.output_path)
-            score_map = self._score_map(output, config)
-            mask = self._restore_mask(score_map, geometry, config)
+            decoded = self._decode_outputs(raw_output, geometry=geometry, config=config)
+            mask = self._restore_mask(decoded.lane_probability, geometry, config)
         except LaneContractError:
             raise
         except Exception as exc:
@@ -264,6 +474,17 @@ class LaneDetector:
             inference_ms=inference_ms,
             preprocessing_ms=preprocessing_ms,
             postprocessing_ms=postprocessing_ms,
+            lane_probability=decoded.lane_probability,
+            color_map=decoded.color_map,
+            color_confidence=decoded.color_confidence,
+            color_classes=(
+                config.color_output.classes if config.color_output is not None else ()
+            ),
+            type_map=decoded.type_map,
+            type_confidence=decoded.type_confidence,
+            type_classes=(
+                config.type_output.classes if config.type_output is not None else ()
+            ),
         )
 
     def unload(self) -> None:
@@ -337,6 +558,27 @@ class LaneDetector:
                 [config.input_width, config.input_height] if config is not None else None
             ),
             "threshold": config.threshold if config is not None else None,
+            "outputs": (
+                {
+                    "order": list(config.outputs_order or ("lane",)),
+                    "color_classes": (
+                        list(config.color_output.classes)
+                        if config.color_output is not None
+                        else []
+                    ),
+                    "type_classes": (
+                        list(config.type_output.classes)
+                        if config.type_output is not None
+                        else []
+                    ),
+                }
+                if config is not None
+                else None
+            ),
+            "stage": config.stage if config is not None else None,
+            "threshold_calibrated": (
+                config.threshold_calibrated if config is not None else None
+            ),
             "model_load_ms": self._model_load_ms,
             "warmup_ms": self._warmup_ms,
             "error": error,
@@ -433,6 +675,13 @@ class LaneDetector:
         if config.output_layout == "NCHW":
             if array.ndim != 4 or array.shape[0] != 1:
                 raise LaneContractError("NCHW output must have shape [1, C, H, W]")
+            if (
+                config.lane_output_channels is not None
+                and array.shape[1] != config.lane_output_channels
+            ):
+                raise LaneContractError(
+                    "lane_logits channel count does not match deployment contract"
+                )
             assert config.output_channel is not None
             if config.output_channel >= array.shape[1]:
                 raise LaneContractError("output_channel is outside the model output")
@@ -440,6 +689,13 @@ class LaneDetector:
         elif config.output_layout == "NHWC":
             if array.ndim != 4 or array.shape[0] != 1:
                 raise LaneContractError("NHWC output must have shape [1, H, W, C]")
+            if (
+                config.lane_output_channels is not None
+                and array.shape[3] != config.lane_output_channels
+            ):
+                raise LaneContractError(
+                    "lane_logits channel count does not match deployment contract"
+                )
             assert config.output_channel is not None
             if config.output_channel >= array.shape[3]:
                 raise LaneContractError("output_channel is outside the model output")
@@ -468,6 +724,184 @@ class LaneDetector:
             raise LaneContractError("Probability output must stay within [0, 1]")
         return score_map
 
+    @classmethod
+    def _decode_outputs(
+        cls,
+        output: Any,
+        *,
+        geometry: _ResizeGeometry | None,
+        config: LaneDeploymentConfig,
+    ) -> _DecodedLaneOutputs:
+        lane_output = cls._extract_task_output(
+            output,
+            name=config.lane_output_name,
+            order=config.outputs_order,
+            fallback_path=config.output_path,
+        )
+        lane_probability = cls._score_map(lane_output, config)
+        if geometry is not None:
+            lane_probability = cls._crop_content_map(
+                lane_probability,
+                geometry=geometry,
+                input_width=config.input_width,
+                input_height=config.input_height,
+                output_width=config.output_width,
+                output_height=config.output_height,
+                resize_mode=config.resize_mode,
+            )
+        lane_probability = np.ascontiguousarray(lane_probability, dtype=np.float32)
+
+        attribute_values: dict[str, np.ndarray | None] = {
+            "color_map": None,
+            "color_confidence": None,
+            "type_map": None,
+            "type_confidence": None,
+        }
+        for prefix, attribute_config in (
+            ("color", config.color_output),
+            ("type", config.type_output),
+        ):
+            if attribute_config is None:
+                continue
+            selected = cls._extract_task_output(
+                output,
+                name=attribute_config.name,
+                order=config.outputs_order,
+                fallback_path=attribute_config.output_path,
+            )
+            class_map, confidence = cls._class_prediction(selected, attribute_config)
+            if geometry is not None:
+                class_map = cls._crop_content_map(
+                    class_map,
+                    geometry=geometry,
+                    input_width=config.input_width,
+                    input_height=config.input_height,
+                    output_width=attribute_config.output_width,
+                    output_height=attribute_config.output_height,
+                    resize_mode=config.resize_mode,
+                )
+                confidence = cls._crop_content_map(
+                    confidence,
+                    geometry=geometry,
+                    input_width=config.input_width,
+                    input_height=config.input_height,
+                    output_width=attribute_config.output_width,
+                    output_height=attribute_config.output_height,
+                    resize_mode=config.resize_mode,
+                )
+            valid_probability = lane_probability
+            if valid_probability.shape != class_map.shape:
+                valid_probability = cls._resize_probability(
+                    valid_probability,
+                    width=class_map.shape[1],
+                    height=class_map.shape[0],
+                )
+            valid = valid_probability >= config.threshold
+            class_map = np.ascontiguousarray(class_map, dtype=np.uint8)
+            confidence = np.ascontiguousarray(confidence, dtype=np.float32)
+            class_map[~valid] = np.uint8(255)
+            confidence[~valid] = np.float32(0.0)
+            attribute_values[f"{prefix}_map"] = class_map
+            attribute_values[f"{prefix}_confidence"] = confidence
+
+        return _DecodedLaneOutputs(
+            lane_probability=lane_probability,
+            color_map=attribute_values["color_map"],
+            color_confidence=attribute_values["color_confidence"],
+            type_map=attribute_values["type_map"],
+            type_confidence=attribute_values["type_confidence"],
+        )
+
+    @classmethod
+    def _class_prediction(
+        cls,
+        output: Any,
+        config: LaneAttributeOutputConfig,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        array = cls._as_numpy(output)
+        if config.output_layout == "NCHW":
+            if array.ndim != 4 or array.shape[0] != 1:
+                raise LaneContractError(
+                    f"{config.name} NCHW output must have shape [1, C, H, W]"
+                )
+            channel_maps = array[0]
+        else:
+            if array.ndim != 4 or array.shape[0] != 1:
+                raise LaneContractError(
+                    f"{config.name} NHWC output must have shape [1, H, W, C]"
+                )
+            channel_maps = array[0].transpose(2, 0, 1)
+        if channel_maps.shape != (
+            config.channels,
+            config.output_height,
+            config.output_width,
+        ):
+            raise LaneContractError(
+                f"{config.name} shape {array.shape} does not match configured "
+                f"channels/spatial size ({config.channels}, {config.output_height}, "
+                f"{config.output_width})"
+            )
+        channel_maps = channel_maps.astype(np.float32, copy=False)
+        if not np.isfinite(channel_maps).all():
+            raise LaneContractError(f"{config.name} contains non-finite values")
+        if config.activation == "softmax":
+            shifted = channel_maps - np.max(channel_maps, axis=0, keepdims=True)
+            probabilities = np.exp(shifted)
+            probabilities /= np.sum(probabilities, axis=0, keepdims=True)
+        else:
+            if np.any(channel_maps < 0.0) or np.any(channel_maps > 1.0):
+                raise LaneContractError(
+                    f"{config.name} probability output must stay within [0, 1]"
+                )
+            probabilities = channel_maps
+        class_map = np.argmax(probabilities, axis=0).astype(np.uint8, copy=False)
+        confidence = np.take_along_axis(
+            probabilities,
+            class_map[np.newaxis, ...],
+            axis=0,
+        )[0].astype(np.float32, copy=False)
+        return class_map, confidence
+
+    @staticmethod
+    def _crop_content_map(
+        value_map: np.ndarray,
+        *,
+        geometry: _ResizeGeometry,
+        input_width: int,
+        input_height: int,
+        output_width: int,
+        output_height: int,
+        resize_mode: str,
+    ) -> np.ndarray:
+        if resize_mode != "letterbox":
+            return value_map
+        scale_x = output_width / input_width
+        scale_y = output_height / input_height
+        left = max(0, min(output_width - 1, round(geometry.content_left * scale_x)))
+        top = max(0, min(output_height - 1, round(geometry.content_top * scale_y)))
+        right = max(
+            left + 1,
+            min(output_width, round((geometry.content_left + geometry.content_width) * scale_x)),
+        )
+        bottom = max(
+            top + 1,
+            min(output_height, round((geometry.content_top + geometry.content_height) * scale_y)),
+        )
+        return value_map[top:bottom, left:right]
+
+    @staticmethod
+    def _resize_probability(
+        probability: np.ndarray,
+        *,
+        width: int,
+        height: int,
+    ) -> np.ndarray:
+        try:
+            import cv2  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise LaneRuntimeError("OpenCV is required for lane postprocessing") from exc
+        return cv2.resize(probability, (width, height), interpolation=cv2.INTER_LINEAR)
+
     @staticmethod
     def _restore_mask(
         score_map: np.ndarray,
@@ -479,32 +913,41 @@ class LaneDetector:
         except ImportError as exc:
             raise LaneRuntimeError("OpenCV is required for lane postprocessing") from exc
 
-        if config.resize_mode == "letterbox":
-            scale_x = config.output_width / geometry.input_width
-            scale_y = config.output_height / geometry.input_height
-            left = max(0, min(config.output_width - 1, round(geometry.content_left * scale_x)))
-            top = max(0, min(config.output_height - 1, round(geometry.content_top * scale_y)))
-            right = max(
-                left + 1,
-                min(
-                    config.output_width,
-                    round((geometry.content_left + geometry.content_width) * scale_x),
-                ),
-            )
-            bottom = max(
-                top + 1,
-                min(
-                    config.output_height,
-                    round((geometry.content_top + geometry.content_height) * scale_y),
-                ),
-            )
-            score_map = score_map[top:bottom, left:right]
         restored = cv2.resize(
             score_map,
             (geometry.original_width, geometry.original_height),
             interpolation=cv2.INTER_LINEAR,
         )
         return np.asarray(restored >= config.threshold, dtype=np.bool_)
+
+    @classmethod
+    def _extract_task_output(
+        cls,
+        output: Any,
+        *,
+        name: str | None,
+        order: tuple[str, ...],
+        fallback_path: list[str | int],
+    ) -> Any:
+        if not order or name is None:
+            return cls._extract_output(output, fallback_path)
+        if isinstance(output, Mapping):
+            if name not in output:
+                raise LaneContractError(f"Model output key '{name}' was not found")
+            return output[name]
+        if not isinstance(output, (str, bytes)) and isinstance(output, Sequence):
+            index = order.index(name)
+            if index >= len(output):
+                raise LaneContractError(
+                    f"Model returned {len(output)} outputs, expected {len(order)}"
+                )
+            return output[index]
+        if len(order) == 1 and order[0] == name:
+            return output
+        raise LaneContractError(
+            "Multi-task model output must be a tuple/list ordered by outputs.order "
+            "or a dict keyed by output name"
+        )
 
     @staticmethod
     def _extract_output(output: Any, path: list[str | int]) -> Any:

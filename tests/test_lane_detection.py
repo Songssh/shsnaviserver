@@ -222,6 +222,10 @@ class RecordingCorrector:
             age=self.calls,
             matched_frames=self.calls,
             missed_frames=0,
+            color="white",
+            color_confidence=0.94,
+            lane_type="solid",
+            type_confidence=0.91,
         )
         return LaneCorrectionResult(
             source_sequence=frame_metadata.source_sequence,
@@ -350,6 +354,8 @@ def test_correction_is_optional_and_raw_mask_remains_available() -> None:
         assert service.status()["correction_enabled"] is True
         assert service.status()["correction_ms"] is not None
         assert service.status()["tracks"] == 1
+        assert service.status()["lanes"][0]["color"] == "white"
+        assert service.status()["lanes"][0]["type"] == "solid"
         initial_generation = camera.status()["generation"]
         initial_load_calls = detector.load_calls
 
@@ -541,6 +547,49 @@ def deployment_contract(**overrides: Any) -> dict[str, Any]:
     return contract
 
 
+def multi_deployment_contract(**overrides: Any) -> dict[str, Any]:
+    contract: dict[str, Any] = {
+        "format_version": 1,
+        "model": "SHSLane-Multi v1",
+        "stage": "intermediate",
+        "threshold_calibrated": False,
+        "input": {
+            "width": 2,
+            "height": 2,
+            "channels": 3,
+            "format": "RGB",
+            "range": "0.0-1.0",
+            "normalization": "none",
+        },
+        "outputs": {
+            "order": [
+                "lane_type_logits",
+                "lane_logits",
+                "lane_color_logits",
+            ],
+            "lane_logits": {
+                "channels": 1,
+                "activation": "sigmoid",
+                "threshold": 0.5,
+            },
+            "lane_color_logits": {
+                "channels": 3,
+                "activation": "softmax",
+                "classes": ["yellow", "blue", "white"],
+                "valid_where": "lane probability is above threshold",
+            },
+            "lane_type_logits": {
+                "channels": 2,
+                "activation": "softmax",
+                "classes": ["solid", "dotted"],
+                "valid_where": "lane probability is above threshold",
+            },
+        },
+    }
+    contract.update(overrides)
+    return contract
+
+
 def test_deployment_contract_requires_canonical_runtime_only_metadata() -> None:
     config = LaneDeploymentConfig.model_validate(deployment_contract())
 
@@ -557,6 +606,30 @@ def test_deployment_contract_requires_canonical_runtime_only_metadata() -> None:
         LaneDeploymentConfig.model_validate(
             deployment_contract(output_type="logits", activation="none")
         )
+
+
+def test_nested_multitask_deployment_uses_metadata_for_all_output_heads() -> None:
+    config = LaneDeploymentConfig.model_validate(multi_deployment_contract())
+
+    assert (config.input_width, config.input_height) == (2, 2)
+    assert config.input_range == (0.0, 1.0)
+    assert config.threshold == pytest.approx(0.5)
+    assert config.outputs_order == (
+        "lane_type_logits",
+        "lane_logits",
+        "lane_color_logits",
+    )
+    assert config.color_output is not None
+    assert config.color_output.classes == ("yellow", "blue", "white")
+    assert config.type_output is not None
+    assert config.type_output.classes == ("solid", "dotted")
+    assert config.stage == "intermediate"
+    assert config.threshold_calibrated is False
+
+    invalid = multi_deployment_contract()
+    invalid["outputs"]["lane_color_logits"]["classes"] = ["white", "yellow"]
+    with pytest.raises(ValidationError, match="classes length must match channels"):
+        LaneDeploymentConfig.model_validate(invalid)
 
 
 def test_repository_shslane_metadata_separates_runtime_and_evaluation() -> None:
@@ -595,6 +668,32 @@ def test_repository_shslane_metadata_separates_runtime_and_evaluation() -> None:
     )
 
 
+def test_repository_multitask_metadata_uses_full_artifact_and_nested_contract() -> None:
+    model_dir = (
+        Path(__file__).resolve().parents[1]
+        / "model_data"
+        / "lane"
+        / "shslane_multi_v1"
+    )
+    deployment = json.loads(
+        (model_dir / "deployment.json").read_text(encoding="utf-8")
+    )
+    manifest = json.loads((model_dir / "model.json").read_text(encoding="utf-8"))
+
+    config = LaneDeploymentConfig.model_validate(deployment)
+
+    assert manifest["id"] == "shslane_multi_v1"
+    assert manifest["entrypoint"] == "shslane_multi_v1.pt"
+    assert manifest["entrypoint"] != "shslane_multi_v1_lane_only.pt"
+    assert config.model == "SHSLane-Multi v1"
+    assert (config.input_width, config.input_height) == (512, 288)
+    assert config.threshold == pytest.approx(0.5)
+    assert config.color_output is not None
+    assert config.color_output.classes == ("blue", "white", "yellow")
+    assert config.type_output is not None
+    assert config.type_output.classes == ("dotted", "solid")
+
+
 def create_lane_artifact(root: Path, *, include_deployment: bool = True) -> Path:
     model_dir = root / "lane" / "shslane_tiny_v0"
     model_dir.mkdir(parents=True)
@@ -617,6 +716,31 @@ def create_lane_artifact(root: Path, *, include_deployment: bool = True) -> Path
         (model_dir / "deployment.json").write_text(
             json.dumps(deployment_contract()), encoding="utf-8"
         )
+    return model_dir
+
+
+def create_multi_lane_artifact(root: Path) -> Path:
+    model_dir = root / "lane" / "shslane_multi_v1"
+    model_dir.mkdir(parents=True)
+    (model_dir / "model.json").write_text(
+        json.dumps(
+            {
+                "id": "shslane_multi_v1",
+                "name": "SHSLane-Multi v1",
+                "type": "lane",
+                "version": "v1",
+                "runtime": "torchscript",
+                "entrypoint": "shslane_multi_v1.pt",
+                "description": "test multi-task lane artifact",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (model_dir / "shslane_multi_v1.pt").write_bytes(b"test placeholder")
+    (model_dir / "deployment.json").write_text(
+        json.dumps(multi_deployment_contract()),
+        encoding="utf-8",
+    )
     return model_dir
 
 
@@ -665,6 +789,65 @@ def test_detector_uses_strict_contract_and_loads_runtime_once(tmp_path: Path) ->
     description = detector.describe()
     assert description["model_load_ms"] is not None
     assert description["warmup_ms"] is not None
+
+
+def test_detector_decodes_one_multitask_forward_and_invalidates_background(
+    tmp_path: Path,
+) -> None:
+    model_root = tmp_path / "model_data"
+    model_dir = create_multi_lane_artifact(model_root)
+    calls = 0
+
+    lane_logits = np.asarray([[[[-10.0, 10.0], [10.0, -10.0]]]], dtype=np.float32)
+    color_logits = np.zeros((1, 3, 2, 2), dtype=np.float32)
+    color_logits[:, 1] = 8.0
+    type_logits = np.zeros((1, 2, 2, 2), dtype=np.float32)
+    type_logits[:, 0] = 7.0
+
+    def runner(_model: object, _input_array: np.ndarray) -> tuple[np.ndarray, ...]:
+        nonlocal calls
+        calls += 1
+        # The tuple intentionally follows deployment outputs.order, not task order.
+        return type_logits, lane_logits, color_logits
+
+    def loader(path: Path, device: str) -> object:
+        assert path == model_dir / "shslane_multi_v1.pt"
+        assert device == "cpu"
+        return object()
+
+    detector = LaneDetector(
+        model_registry=ModelRegistry(root_directory=model_root),
+        model_id="shslane_multi_v1",
+        runtime_loader=loader,
+        runtime_runner=runner,
+    )
+
+    prediction = detector.detect(np.zeros((4, 4, 3), dtype=np.uint8))
+
+    assert calls == 2  # one warm-up and one real frame, each with all three heads
+    assert prediction.mask.shape == (4, 4)
+    assert prediction.lane_probability is not None
+    assert prediction.lane_probability.shape == (2, 2)
+    assert prediction.color_classes == ("yellow", "blue", "white")
+    assert prediction.type_classes == ("solid", "dotted")
+    assert prediction.color_map is not None
+    assert prediction.color_confidence is not None
+    assert prediction.type_map is not None
+    assert prediction.type_confidence is not None
+    lane_valid = prediction.lane_probability >= 0.5
+    assert np.all(prediction.color_map[lane_valid] == 1)
+    assert np.all(prediction.type_map[lane_valid] == 0)
+    assert np.all(prediction.color_map[~lane_valid] == 255)
+    assert np.all(prediction.type_map[~lane_valid] == 255)
+    assert np.all(prediction.color_confidence[~lane_valid] == 0.0)
+    assert np.all(prediction.type_confidence[~lane_valid] == 0.0)
+    assert np.all(prediction.color_confidence[lane_valid] > 0.99)
+    assert np.all(prediction.type_confidence[lane_valid] > 0.99)
+    assert detector.describe()["outputs"]["order"] == [
+        "lane_type_logits",
+        "lane_logits",
+        "lane_color_logits",
+    ]
 
 
 def test_real_torchscript_fixture_loads_warms_and_applies_logit_threshold(

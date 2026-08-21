@@ -40,6 +40,9 @@ class LaneCorrectionConfig:
     new_track_confidence: float = 0.55
     matched_confidence_gain: float = 0.16
     minimum_track_confidence: float = 0.20
+    attribute_band_width_ratio: float = 0.014
+    minimum_attribute_pixels: int = 3
+    attribute_temporal_decay: float = 0.80
 
     def __post_init__(self) -> None:
         positive_integers = {
@@ -51,6 +54,7 @@ class LaneCorrectionConfig:
             "minimum_curve_points": self.minimum_curve_points,
             "geometry_sample_count": self.geometry_sample_count,
             "history_size": self.history_size,
+            "minimum_attribute_pixels": self.minimum_attribute_pixels,
         }
         for name, value in positive_integers.items():
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -81,6 +85,7 @@ class LaneCorrectionConfig:
             "outlier_threshold_ratio": self.outlier_threshold_ratio,
             "history_seconds": self.history_seconds,
             "association_distance_ratio": self.association_distance_ratio,
+            "attribute_band_width_ratio": self.attribute_band_width_ratio,
         }
         for name, value in positive_floats.items():
             if (
@@ -96,6 +101,7 @@ class LaneCorrectionConfig:
             "new_track_confidence": self.new_track_confidence,
             "matched_confidence_gain": self.matched_confidence_gain,
             "minimum_track_confidence": self.minimum_track_confidence,
+            "attribute_temporal_decay": self.attribute_temporal_decay,
         }
         for name, value in unit_values.items():
             if (
@@ -112,6 +118,13 @@ class LaneObservation:
     """Raw model observation retained independently from corrected geometry."""
 
     mask: np.ndarray
+    lane_probability: np.ndarray | None = None
+    color_map: np.ndarray | None = None
+    color_confidence: np.ndarray | None = None
+    color_classes: tuple[str, ...] = ()
+    type_map: np.ndarray | None = None
+    type_confidence: np.ndarray | None = None
+    type_classes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +145,10 @@ class LaneCurve:
     age: int
     matched_frames: int
     missed_frames: int
+    color: str | None = None
+    color_confidence: float | None = None
+    lane_type: str | None = None
+    type_confidence: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +188,10 @@ class _PointChain:
 class _CandidateGeometry:
     x_samples: np.ndarray
     confidence: float
+    color_scores: np.ndarray | None = None
+    color_classes: tuple[str, ...] = ()
+    type_scores: np.ndarray | None = None
+    type_classes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +207,10 @@ class _LaneTrack:
     history: deque[_GeometryObservation]
     x_samples: np.ndarray
     confidence: float
+    color_scores: np.ndarray | None = None
+    color_classes: tuple[str, ...] = ()
+    type_scores: np.ndarray | None = None
+    type_classes: tuple[str, ...] = ()
     age: int = 1
     matched_frames: int = 1
     missed_frames: int = 0
@@ -228,10 +253,14 @@ class PolynomialLaneCorrector:
 
             cleaned = self._spatial_cleanup(mask)
             chains = self._extract_point_chains(cleaned)
-            candidates = tuple(
+            fitted_candidates = tuple(
                 candidate
                 for chain in chains
                 if (candidate := self._fit_candidate(chain)) is not None
+            )
+            candidates = tuple(
+                self._attach_attributes(candidate, observation)
+                for candidate in fitted_candidates
             )
             self._update_tracks(candidates, frame_metadata.captured_monotonic)
             curves = self._render_curves(frame_metadata)
@@ -275,6 +304,7 @@ class PolynomialLaneCorrector:
             )
         if not math.isfinite(metadata.captured_monotonic):
             raise LaneCorrectionError("Lane frame timestamp must be finite")
+        self._validate_attribute_maps(observation)
 
         if metadata.width <= self._config.processing_max_width:
             return mask
@@ -287,6 +317,54 @@ class PolynomialLaneCorrector:
             interpolation=cv2.INTER_NEAREST,
         )
         return np.asarray(resized > 0, dtype=np.bool_)
+
+    @staticmethod
+    def _validate_attribute_maps(observation: LaneObservation) -> None:
+        for name, class_map, confidence, classes in (
+            (
+                "color",
+                observation.color_map,
+                observation.color_confidence,
+                observation.color_classes,
+            ),
+            (
+                "type",
+                observation.type_map,
+                observation.type_confidence,
+                observation.type_classes,
+            ),
+        ):
+            values = (class_map, confidence)
+            if all(value is None for value in values):
+                if classes:
+                    raise LaneCorrectionError(
+                        f"Lane {name} classes require matching map and confidence"
+                    )
+                continue
+            if any(value is None for value in values) or not classes:
+                raise LaneCorrectionError(
+                    f"Lane {name} map, confidence, and classes must be provided together"
+                )
+            class_array = np.asarray(class_map)
+            confidence_array = np.asarray(confidence)
+            if class_array.ndim != 2 or confidence_array.shape != class_array.shape:
+                raise LaneCorrectionError(
+                    f"Lane {name} map and confidence must have matching HW shape"
+                )
+            if not np.isfinite(confidence_array).all() or np.any(confidence_array < 0.0) or np.any(
+                confidence_array > 1.0
+            ):
+                raise LaneCorrectionError(
+                    f"Lane {name} confidence must contain finite values in [0, 1]"
+                )
+            valid = class_array != 255
+            if valid.any() and (
+                np.any(class_array[valid] < 0)
+                or np.any(class_array[valid] >= len(classes))
+            ):
+                raise LaneCorrectionError(
+                    f"Lane {name} map contains an out-of-range class index"
+                )
 
     def _spatial_cleanup(self, mask: np.ndarray) -> np.ndarray:
         if not mask.any():
@@ -465,6 +543,75 @@ class PolynomialLaneCorrector:
         confidence = min(1.0, max(0.05, 0.55 * inlier_ratio + 0.45 * vertical_score))
         return _CandidateGeometry(x_samples=x_samples, confidence=confidence)
 
+    def _attach_attributes(
+        self,
+        candidate: _CandidateGeometry,
+        observation: LaneObservation,
+    ) -> _CandidateGeometry:
+        return _CandidateGeometry(
+            x_samples=candidate.x_samples,
+            confidence=candidate.confidence,
+            color_scores=self._aggregate_attribute(
+                candidate,
+                class_map=observation.color_map,
+                confidence=observation.color_confidence,
+                class_count=len(observation.color_classes),
+            ),
+            color_classes=observation.color_classes,
+            type_scores=self._aggregate_attribute(
+                candidate,
+                class_map=observation.type_map,
+                confidence=observation.type_confidence,
+                class_count=len(observation.type_classes),
+            ),
+            type_classes=observation.type_classes,
+        )
+
+    def _aggregate_attribute(
+        self,
+        candidate: _CandidateGeometry,
+        *,
+        class_map: np.ndarray | None,
+        confidence: np.ndarray | None,
+        class_count: int,
+    ) -> np.ndarray | None:
+        if class_map is None or confidence is None or class_count < 1:
+            return None
+        class_array = np.asarray(class_map)
+        confidence_array = np.asarray(confidence, dtype=np.float32)
+        height, width = class_array.shape
+        valid_geometry = np.isfinite(candidate.x_samples)
+        if int(valid_geometry.sum()) < 2:
+            return None
+        points = np.column_stack(
+            (
+                np.rint(
+                    np.clip(candidate.x_samples[valid_geometry], 0.0, 1.0)
+                    * max(1, width - 1)
+                ),
+                np.rint(self._sample_y[valid_geometry] * max(1, height - 1)),
+            )
+        ).astype(np.int32)
+        support_band = np.zeros((height, width), dtype=np.uint8)
+        thickness = max(1, round(width * self._config.attribute_band_width_ratio))
+        cv2 = self._opencv()
+        cv2.polylines(
+            support_band,
+            [points.reshape((-1, 1, 2))],
+            isClosed=False,
+            color=1,
+            thickness=thickness,
+            lineType=cv2.LINE_8,
+        )
+        support = (support_band > 0) & (class_array != 255)
+        support_count = int(support.sum())
+        if support_count < self._config.minimum_attribute_pixels:
+            return None
+        indexes = class_array[support].astype(np.int64, copy=False)
+        weights = confidence_array[support].astype(np.float64, copy=False)
+        totals = np.bincount(indexes, weights=weights, minlength=class_count)
+        return np.asarray(totals[:class_count] / support_count, dtype=np.float32)
+
     def _polyfit(self, y_values: np.ndarray, x_values: np.ndarray) -> np.ndarray:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -517,6 +664,18 @@ class PolynomialLaneCorrector:
                 max(track.confidence, candidate.confidence)
                 + self._config.matched_confidence_gain,
             )
+            track.color_scores, track.color_classes = self._update_attribute_scores(
+                track.color_scores,
+                track.color_classes,
+                candidate.color_scores,
+                candidate.color_classes,
+            )
+            track.type_scores, track.type_classes = self._update_attribute_scores(
+                track.type_scores,
+                track.type_classes,
+                candidate.type_scores,
+                candidate.type_classes,
+            )
             track.age += 1
             track.matched_frames += 1
             track.missed_frames = 0
@@ -552,9 +711,46 @@ class PolynomialLaneCorrector:
                 history=history,
                 x_samples=candidate.x_samples.copy(),
                 confidence=confidence,
+                color_scores=(
+                    candidate.color_scores.copy()
+                    if candidate.color_scores is not None
+                    else None
+                ),
+                color_classes=candidate.color_classes,
+                type_scores=(
+                    candidate.type_scores.copy()
+                    if candidate.type_scores is not None
+                    else None
+                ),
+                type_classes=candidate.type_classes,
             )
             self._tracks[track.track_id] = track
             self._next_track_id += 1
+
+    def _update_attribute_scores(
+        self,
+        existing_scores: np.ndarray | None,
+        existing_classes: tuple[str, ...],
+        observed_scores: np.ndarray | None,
+        observed_classes: tuple[str, ...],
+    ) -> tuple[np.ndarray | None, tuple[str, ...]]:
+        if observed_scores is None:
+            return existing_scores, existing_classes
+        if existing_scores is None or existing_classes != observed_classes:
+            return observed_scores.copy(), observed_classes
+        decay = self._config.attribute_temporal_decay
+        updated = existing_scores * decay + observed_scores * (1.0 - decay)
+        return np.asarray(updated, dtype=np.float32), existing_classes
+
+    @staticmethod
+    def _resolved_attribute(
+        scores: np.ndarray | None,
+        classes: tuple[str, ...],
+    ) -> tuple[str | None, float | None]:
+        if scores is None or not classes or len(scores) != len(classes):
+            return None, None
+        index = int(np.argmax(scores))
+        return classes[index], float(np.clip(scores[index], 0.0, 1.0))
 
     @staticmethod
     def _geometry_distance(
@@ -612,6 +808,14 @@ class PolynomialLaneCorrector:
                 points = points[keep]
             if len(points) < 2:
                 continue
+            color, color_confidence = self._resolved_attribute(
+                track.color_scores,
+                track.color_classes,
+            )
+            lane_type, type_confidence = self._resolved_attribute(
+                track.type_scores,
+                track.type_classes,
+            )
             curves.append(
                 LaneCurve(
                     track_id=track.track_id,
@@ -621,6 +825,10 @@ class PolynomialLaneCorrector:
                     age=track.age,
                     matched_frames=track.matched_frames,
                     missed_frames=track.missed_frames,
+                    color=color,
+                    color_confidence=color_confidence,
+                    lane_type=lane_type,
+                    type_confidence=type_confidence,
                 )
             )
         return tuple(

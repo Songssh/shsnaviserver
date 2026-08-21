@@ -1,6 +1,7 @@
 """Camera perception components kept independent from camera acquisition."""
 
 from .lane_detector import (
+    LaneAttributeOutputConfig,
     LaneContractError,
     LaneDeploymentConfig,
     LaneDetector,
@@ -22,6 +23,7 @@ from .lane_correction import (
 from .lane_overlay import LaneOverlayRenderer
 
 __all__ = [
+    "LaneAttributeOutputConfig",
     "LaneContractError",
     "LaneCorrectionConfig",
     "LaneCorrectionError",

@@ -4,7 +4,8 @@ import shutil
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,7 @@ from shsnavi_server.config import (
 from shsnavi_server.services.camera import (
     CameraBackend,
     CameraManager,
+    CameraOpenError,
     CameraReconfigureError,
 )
 
@@ -60,9 +62,15 @@ class FakeVideoCapture:
         self.index = index
         self._opened = opened
         self._fail_reads = fail_reads
+        self._remaining_read_failures = 0
         self._frame_number = 0
         self._lock = threading.Lock()
-        self._properties = {3: 1280.0, 4: 720.0, 5: 30.0}
+        self._properties = {
+            3: 1280.0,
+            4: 720.0,
+            5: 30.0,
+            6: float(int.from_bytes(b"MJPG", "little")),
+        }
         self._adjusted_values = adjusted_values
         self._fail_on_set = fail_on_set
         self.set_calls: list[tuple[int, float]] = []
@@ -76,6 +84,9 @@ class FakeVideoCapture:
         time.sleep(0.004)
         with self._lock:
             if not self._opened or self._fail_reads.is_set():
+                return False, None
+            if self._remaining_read_failures > 0:
+                self._remaining_read_failures -= 1
                 return False, None
             self._frame_number += 1
             return True, FakeFrame(
@@ -104,14 +115,19 @@ class FakeVideoCapture:
             self.release_count += 1
             self._opened = False
 
+    def getBackendName(self) -> str:
+        return "MOCK"
+
+    def fail_next_reads(self, count: int) -> None:
+        with self._lock:
+            self._remaining_read_failures = count
+
 
 class FakeCaptureFactory:
     def __init__(self, available_indices: set[int]) -> None:
         self.available_indices = available_indices
         self.created: list[FakeVideoCapture] = []
-        self.fail_reads = {
-            index: threading.Event() for index in available_indices
-        }
+        self.fail_reads = {index: threading.Event() for index in available_indices}
         self.adjusted_values: dict[tuple[int, float], float] = {}
         self.fail_next_configure = False
 
@@ -136,6 +152,110 @@ class FakeCaptureFactory:
         )
 
 
+class ManualClock:
+    def __init__(self) -> None:
+        self._value = 100.0
+        self._lock = threading.Lock()
+
+    def __call__(self) -> float:
+        with self._lock:
+            return self._value
+
+    def advance(self, seconds: float) -> None:
+        with self._lock:
+            self._value += seconds
+
+
+@dataclass(frozen=True, slots=True)
+class ScriptedCaptureSpec:
+    latencies: tuple[float, ...] = ()
+    repeat_latency: float = 1.0 / 30.0
+    results: tuple[bool, ...] = ()
+    repeat_result: bool = True
+
+
+class ScriptedVideoCapture:
+    def __init__(
+        self,
+        *,
+        index: int,
+        clock: ManualClock,
+        spec: ScriptedCaptureSpec,
+    ) -> None:
+        self.index = index
+        self._clock = clock
+        self._latencies = deque(spec.latencies)
+        self._repeat_latency = spec.repeat_latency
+        self._results = deque(spec.results)
+        self._repeat_result = spec.repeat_result
+        self._opened = True
+        self._frame_number = 0
+        self._properties = {
+            3: 1280.0,
+            4: 720.0,
+            5: 30.0,
+            6: float(int.from_bytes(b"MJPG", "little")),
+        }
+        self._lock = threading.Lock()
+        self.release_count = 0
+
+    def isOpened(self) -> bool:
+        with self._lock:
+            return self._opened
+
+    def read(self) -> tuple[bool, FakeFrame | None]:
+        time.sleep(0.001)
+        with self._lock:
+            if not self._opened:
+                return False, None
+            latency = (
+                self._latencies.popleft() if self._latencies else self._repeat_latency
+            )
+            readable = self._results.popleft() if self._results else self._repeat_result
+            self._clock.advance(latency)
+            if not readable:
+                return False, None
+            self._frame_number += 1
+            return True, FakeFrame(number=self._frame_number)
+
+    def get(self, property_id: int) -> float:
+        with self._lock:
+            return self._properties.get(property_id, 0.0)
+
+    def set(self, property_id: int, value: float) -> bool:
+        with self._lock:
+            self._properties[property_id] = value
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            self.release_count += 1
+            self._opened = False
+
+    def getBackendName(self) -> str:
+        return "MOCK-SCRIPTED"
+
+
+class ScriptedCaptureFactory:
+    def __init__(
+        self,
+        *,
+        clock: ManualClock,
+        specs: list[ScriptedCaptureSpec],
+    ) -> None:
+        self._clock = clock
+        self._specs = deque(specs)
+        self.created: list[ScriptedVideoCapture] = []
+
+    def __call__(self, index: int, backend: int) -> ScriptedVideoCapture:
+        assert index == 0
+        assert backend == MOCK_BACKEND.code
+        spec = self._specs.popleft() if self._specs else ScriptedCaptureSpec()
+        capture = ScriptedVideoCapture(index=index, clock=self._clock, spec=spec)
+        self.created.append(capture)
+        return capture
+
+
 def encode_fake_jpeg(frame: FakeFrame) -> bytes:
     return b"\xff\xd8fake-jpeg-" + str(frame.number).encode("ascii") + b"\xff\xd9"
 
@@ -152,7 +272,32 @@ def make_manager(
         max_device_index=3,
         probe_read_attempts=1,
         read_failure_threshold=read_failure_threshold,
+        recovery_backoff_seconds=(0.02,),
         thread_join_timeout_seconds=0.5,
+    )
+
+
+def make_scripted_manager(
+    factory: ScriptedCaptureFactory,
+    clock: ManualClock,
+    *,
+    recovery_backoff_seconds: tuple[float, ...] = (0.01,),
+) -> CameraManager:
+    return CameraManager(
+        capture_factory=factory,
+        jpeg_encoder=encode_fake_jpeg,
+        backends=(MOCK_BACKEND,),
+        max_device_index=1,
+        probe_read_attempts=1,
+        read_failure_threshold=3,
+        initial_validation_attempts=3,
+        initial_valid_frame_count=2,
+        slow_read_threshold=3,
+        abnormal_read_latency_seconds=0.5,
+        recovery_backoff_seconds=recovery_backoff_seconds,
+        thread_join_timeout_seconds=0.5,
+        monotonic=clock,
+        wall_clock=lambda: 1_700_000_000.0 + clock(),
     )
 
 
@@ -164,15 +309,6 @@ def wait_for_frame(manager: CameraManager) -> None:
     raise AssertionError("Camera manager did not publish a frame")
 
 
-def wait_for_error(manager: CameraManager) -> str:
-    for _ in range(100):
-        error = manager.status()["last_error"]
-        if error:
-            return str(error)
-        time.sleep(0.01)
-    raise AssertionError("Camera manager did not report a read error")
-
-
 def wait_for_measured_fps(manager: CameraManager) -> float:
     for _ in range(100):
         measured_fps = manager.status()["measured_fps"]
@@ -180,6 +316,20 @@ def wait_for_measured_fps(manager: CameraManager) -> float:
             return float(measured_fps)
         time.sleep(0.01)
     raise AssertionError("Camera manager did not measure capture FPS")
+
+
+def wait_for_status(
+    manager: CameraManager,
+    predicate: Callable[[dict], bool],
+    *,
+    message: str,
+) -> dict:
+    for _ in range(300):
+        status = manager.status()
+        if predicate(status):
+            return status
+        time.sleep(0.01)
+    raise AssertionError(message)
 
 
 @pytest.fixture
@@ -241,11 +391,17 @@ def test_select_switch_stop_and_status_release_each_persistent_capture() -> None
     wait_for_frame(manager)
 
     assert first_status["opened"] is True
+    assert first_status["healthy"] is True
+    assert first_status["recovering"] is False
+    assert first_status["backend"] == "MOCK"
+    assert first_status["fourcc"] == "MJPG"
+    assert first_status["recovery_count"] == 0
     assert first_status["selected_device"]["id"] == "mock:0"
     live_status = manager.status()
     assert live_status["width"] == 1280
     assert live_status["height"] == 720
     assert live_status["reported_fps"] == 30.0
+    assert live_status["capture_fps"] == live_status["measured_fps"]
     assert live_status["last_frame_at"] is not None
     assert live_status["last_frame_age_seconds"] is not None
 
@@ -349,19 +505,157 @@ def test_repeated_mjpeg_consumers_share_cached_jpeg_and_one_capture() -> None:
         next(first_client)
 
 
-def test_sustained_capture_read_failure_updates_status() -> None:
+def test_sustained_capture_read_failure_recovers_with_new_generation() -> None:
     factory = FakeCaptureFactory({0})
     manager = make_manager(factory, read_failure_threshold=2)
     manager.devices(refresh=True)
     manager.select("mock:0")
     wait_for_frame(manager)
+    original_capture = factory.latest_open_capture(0)
+    original_frame = manager.get_latest_frame()
+    assert original_frame is not None
 
     factory.fail_reads[0].set()
-    error = wait_for_error(manager)
+    recovering = wait_for_status(
+        manager,
+        lambda status: status["recovering"] and status["recovery_count"] == 1,
+        message="Camera manager did not enter recovery",
+    )
 
-    assert "read failed repeatedly" in error
-    assert manager.status()["opened"] is True
+    assert recovering["opened"] is False
+    assert recovering["healthy"] is False
+    assert "read failed repeatedly" in recovering["last_error"]
+    assert recovering["generation"] != original_frame.generation
+    assert manager.get_latest_frame() is None
+    assert original_capture.release_count == 1
+
+    factory.fail_reads[0].clear()
+    recovered = wait_for_status(
+        manager,
+        lambda status: status["opened"] and status["healthy"],
+        message="Camera manager did not recover",
+    )
+    new_frame = manager.wait_for_frame(
+        after_sequence=original_frame.sequence,
+        timeout_seconds=1.0,
+    )
+    assert new_frame is not None
+    assert new_frame.generation == recovered["generation"]
+    assert new_frame.generation != original_frame.generation
+    assert factory.latest_open_capture(0) is not original_capture
     manager.stop()
+
+
+def test_single_temporary_read_failure_does_not_reopen_camera() -> None:
+    factory = FakeCaptureFactory({0})
+    manager = make_manager(factory, read_failure_threshold=3)
+    manager.devices(refresh=True)
+    manager.select("mock:0")
+    wait_for_frame(manager)
+    capture = factory.latest_open_capture(0)
+    generation = manager.status()["generation"]
+    created_count = len(factory.created)
+
+    capture.fail_next_reads(1)
+    time.sleep(0.08)
+
+    status = manager.status()
+    assert status["opened"] is True
+    assert status["healthy"] is True
+    assert status["recovering"] is False
+    assert status["recovery_count"] == 0
+    assert status["generation"] == generation
+    assert len(factory.created) == created_count
+    manager.close()
+
+
+def test_opened_handle_without_initial_frames_recovers_in_background() -> None:
+    clock = ManualClock()
+    factory = ScriptedCaptureFactory(
+        clock=clock,
+        specs=[
+            ScriptedCaptureSpec(),  # enumeration probe
+            ScriptedCaptureSpec(results=(False, False, False), repeat_result=False),
+            ScriptedCaptureSpec(),
+        ],
+    )
+    manager = make_scripted_manager(factory, clock)
+    manager.devices(refresh=True)
+
+    with pytest.raises(CameraOpenError, match="valid initial frames"):
+        manager.select("mock:0")
+
+    recovered = wait_for_status(
+        manager,
+        lambda status: status["opened"] and status["healthy"],
+        message="Camera manager did not recover from an opened handle with no frames",
+    )
+    frame = manager.wait_for_frame(after_sequence=None, timeout_seconds=1.0)
+    assert frame is not None
+    assert recovered["recovery_count"] == 1
+    assert recovered["backend"] == "MOCK-SCRIPTED"
+    assert factory.created[1].release_count == 1
+    assert frame.generation == recovered["generation"]
+    manager.close()
+
+
+def test_repeated_one_second_reads_trigger_recovery_without_real_sleep() -> None:
+    clock = ManualClock()
+    factory = ScriptedCaptureFactory(
+        clock=clock,
+        specs=[
+            ScriptedCaptureSpec(),  # enumeration probe
+            ScriptedCaptureSpec(
+                latencies=(1.0 / 30.0, 1.0 / 30.0, 1.0, 1.0, 1.0),
+                repeat_latency=1.0,
+            ),
+            ScriptedCaptureSpec(),
+        ],
+    )
+    manager = make_scripted_manager(factory, clock)
+    manager.devices(refresh=True)
+    selected = manager.select("mock:0")
+
+    recovered = wait_for_status(
+        manager,
+        lambda status: (
+            status["recovery_count"] == 1 and status["opened"] and status["healthy"]
+        ),
+        message="Camera manager did not recover from repeated slow reads",
+    )
+
+    assert recovered["generation"] != selected["generation"]
+    assert factory.created[1].release_count == 1
+    assert len(factory.created) == 3
+    wait_for_frame(manager)
+    manager.close()
+
+
+def test_shutdown_during_recovery_backoff_does_not_reopen() -> None:
+    clock = ManualClock()
+    factory = ScriptedCaptureFactory(
+        clock=clock,
+        specs=[
+            ScriptedCaptureSpec(),  # enumeration probe
+            ScriptedCaptureSpec(results=(False, False, False), repeat_result=False),
+        ],
+    )
+    manager = make_scripted_manager(
+        factory,
+        clock,
+        recovery_backoff_seconds=(0.2,),
+    )
+    manager.devices(refresh=True)
+
+    with pytest.raises(CameraOpenError):
+        manager.select("mock:0")
+    created_before_close = len(factory.created)
+    manager.close()
+    time.sleep(0.25)
+
+    assert len(factory.created) == created_before_close
+    assert manager.status()["opened"] is False
+    assert manager.status()["recovering"] is False
 
 
 def test_raw_frame_wait_api_returns_newest_frame_with_generation_metadata() -> None:
@@ -434,7 +728,10 @@ def test_camera_api_dashboard_and_shutdown_use_injected_manager(
         assert "window.localStorage.getItem" in view_script.text
         assert "window.localStorage.setItem" in view_script.text
         assert "cameraInfo.hidden = !showCameraInfo" in view_script.text
-        assert "    return false;\n  }\n\n  function storeCameraInfoPreference" in view_script.text
+        assert (
+            "    return false;\n  }\n\n  function storeCameraInfoPreference"
+            in view_script.text
+        )
         assert "preview.dataset.streamSrc" in view_script.text
         assert "object-fit: contain" in view_style.text
         assert ".camera-settings-panel" in view_style.text
@@ -442,6 +739,8 @@ def test_camera_api_dashboard_and_shutdown_use_injected_manager(
         assert ".display-toggle" in view_style.text
         assert "Camera stopped" in view_script.text
         assert "Waiting for camera frame..." in view_script.text
+        assert "Recovering camera..." in view_script.text
+        assert "status?.capture_fps" in view_script.text
         assert "Camera error" in view_script.text
         same_origin_assets = first_view.text + view_script.text
         assert "http://" not in same_origin_assets
@@ -593,14 +892,13 @@ def test_multiple_camera_stream_clients_share_the_selected_capture(
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             responses = [
-                executor.submit(client.get, "/api/camera/stream")
-                for _ in range(2)
+                executor.submit(client.get, "/api/camera/stream") for _ in range(2)
             ]
             time.sleep(0.08)
             assert len(factory.created) == created_before_clients
-            assert len(
-                [capture for capture in factory.created if capture.isOpened()]
-            ) == 1
+            assert (
+                len([capture for capture in factory.created if capture.isOpened()]) == 1
+            )
             manager.close()
             completed = [response.result(timeout=2) for response in responses]
 

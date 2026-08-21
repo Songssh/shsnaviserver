@@ -227,12 +227,13 @@
     const error = status?.last_error;
     const hasFrame = Number(status?.frame_sequence || 0) > 0 && Boolean(status?.last_frame_at);
     renderSettings(status?.settings || latestSettings || {}, { syncInputs: !formInitialized });
-    measuredFps.textContent = `Capture ${formatFps(status?.measured_fps ?? status?.actual_fps)} FPS`;
+    measuredFps.textContent = `Capture ${formatFps(status?.capture_fps ?? status?.measured_fps ?? status?.actual_fps)} FPS`;
     updateApplyState();
 
     if (!opened) {
       detachStream();
-      if (error) showState("Camera error", error);
+      if (status?.recovering) showState("Recovering camera...", error || "Waiting for camera", true);
+      else if (error) showState("Camera error", error);
       else showState("Camera stopped");
       return;
     }

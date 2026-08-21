@@ -1,0 +1,18 @@
+{
+  "id": "shslane_multi_v1",
+  "name": "SHSLane-Multi v1",
+  "type": "lane",
+  "version": "v1",
+  "runtime": "torchscript",
+  "entrypoint": "shslane_multi_v1.pt",
+  "description": "SHSNavi CPU-targeted lane segmentation, color, and type model.",
+  "metadata": {
+    "tasks": [
+      "lane_segmentation",
+      "lane_color_classification",
+      "lane_type_classification"
+    ],
+    "artifact_stage": "intermediate",
+    "compatibility_artifact": "shslane_multi_v1_lane_only.pt"
+  }
+}

@@ -47,6 +47,7 @@ runtime/
 model_data/*/*/*
 !model_data/*/*/model.json
 !model_data/*/*/deployment.json
+!model_data/*/*/*.pt
 
 # Local voice references; keep profile manifests
 voice_data/**

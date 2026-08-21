@@ -462,7 +462,16 @@ when DirectShow finds no frame-producing device. Every probe must successfully o
 read a frame. An active selected camera is not reopened during a refresh. The server uses
 generic `Camera 0`, `Camera 1` labels because OpenCV does not expose a reliable friendly
 name or hardware identifier, and Windows PnP list order is not assumed to match OpenCV
-indices. API responses include the selected backend and index.
+indices. API responses include the selected backend and index. Recovery keeps the selected
+backend instead of guessing that the same numeric index identifies the same hardware in a
+different Windows API.
+
+Every persistent open must produce two valid frames in at most three initial reads, with at
+least one read below the adaptive latency limit. A valid frame has a non-empty buffer and
+positive dimensions; pixel brightness is deliberately not used because a genuinely dark
+camera scene is valid. Open diagnostics log the reason, requested device/backend and format,
+`isOpened()`, OpenCV's actual backend name, reported format/FPS/FOURCC, initial read
+latencies, and time to first valid frame.
 
 ```text
 GET  /api/camera/devices?refresh=false
@@ -486,16 +495,22 @@ Example status:
     "backend_name": "DirectShow"
   },
   "opened": true,
+  "healthy": true,
+  "recovering": false,
+  "backend": "DSHOW",
+  "fourcc": "MJPG",
   "width": 1920,
   "height": 1080,
   "reported_fps": 30.0,
   "actual_fps": 29.82,
   "measured_fps": 29.82,
+  "capture_fps": 29.82,
   "settings": {
     "requested": {"width": 1920, "height": 1080, "fps": 60.0},
     "actual": {"width": 1920, "height": 1080, "fps": 30.0}
   },
   "generation": 3,
+  "recovery_count": 1,
   "frame_sequence": 815,
   "last_frame_at": "2026-08-17T06:20:11.123Z",
   "last_frame_age_seconds": 0.018,
@@ -504,12 +519,32 @@ Example status:
 ```
 
 Runtime updates are serialized with camera select/stop/close, release the old capture
-before reopening the same device, apply all three `CAP_PROP_*` values, verify a frame,
+before reopening the same device, apply all three `CAP_PROP_*` values, validate initial frames,
 and then read the properties back. Unsupported modes therefore remain successful with
 different `requested` and `actual` values. If configuration fails, the manager attempts
 to reopen the previous active mode. `settings.actual.fps` is the driver-reported active
 camera setting; `measured_fps` is the server capture-loop rate (`actual_fps` remains its
-backward-compatible alias).
+backward-compatible alias and `capture_fps` is the explicit status name).
+
+The capture thread declares its handle unhealthy after 10 consecutive invalid reads, three
+consecutive reads above the adaptive latency limit (normally 500 ms for a reported 30 FPS
+camera), or an eight-second capture rate below 10% of the reported FPS. It clears raw/JPEG
+caches, increments camera generation, releases its own handle, and retries the same selected
+device with 0.5, 1, 2, then 5 second bounded backoff. Every retry repeats initial-frame
+validation before `healthy=true`. A failed initial selection still returns the existing 503
+response, while the single camera worker continues recovery until the device becomes ready
+or the user stops it. Shutdown sets that worker's stop event before waiting, so a retry cannot
+reopen the camera during application teardown.
+
+For a manual Windows backend comparison without changing production settings:
+
+```powershell
+.\.venv\Scripts\python.exe tools\camera_diagnostics.py --index 0 --backend all
+.\.venv\Scripts\python.exe tools\camera_diagnostics.py --index 0 --backend all --width 1280 --height 720 --fps 30
+```
+
+The tool reports DSHOW and MSMF open state, actual backend, requested/reported media format,
+FOURCC, read success/failure counts, read-latency samples, frame shapes, and measured FPS.
 
 Perception code running in this process should retrieve, but not reopen, the camera:
 

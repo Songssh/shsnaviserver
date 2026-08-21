@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 CAP_PROP_FRAME_WIDTH = 3
 CAP_PROP_FRAME_HEIGHT = 4
 CAP_PROP_FPS = 5
+CAP_PROP_FOURCC = 6
 MAX_CAMERA_WIDTH = 7680
 MAX_CAMERA_HEIGHT = 4320
 MAX_CAMERA_FPS = 240.0
@@ -57,6 +58,8 @@ class VideoCaptureLike(Protocol):
     def set(self, property_id: int, value: float) -> bool: ...
 
     def release(self) -> None: ...
+
+    def getBackendName(self) -> str: ...
 
 
 CaptureFactory = Callable[[int, int], VideoCaptureLike]
@@ -125,6 +128,14 @@ class ActiveCameraSettings:
         if self.width is None or self.height is None or self.fps is None:
             return None
         return CameraSettings(width=self.width, height=self.height, fps=self.fps)
+
+
+@dataclass(frozen=True, slots=True)
+class OpenedCapture:
+    capture: VideoCaptureLike
+    active_settings: ActiveCameraSettings
+    backend_name: str
+    fourcc: str | None
 
 
 def _default_backends() -> tuple[CameraBackend, ...]:
@@ -213,7 +224,16 @@ class CameraManager:
         max_device_index: int = 10,
         probe_read_attempts: int = 2,
         read_failure_threshold: int = 10,
+        initial_validation_attempts: int = 3,
+        initial_valid_frame_count: int = 2,
+        slow_read_threshold: int = 3,
+        abnormal_read_latency_seconds: float = 0.5,
+        low_fps_ratio: float = 0.1,
+        low_fps_window_seconds: float = 8.0,
+        recovery_backoff_seconds: tuple[float, ...] = (0.5, 1.0, 2.0, 5.0),
         thread_join_timeout_seconds: float = 2.0,
+        monotonic: Callable[[], float] | None = None,
+        wall_clock: Callable[[], float] | None = None,
     ) -> None:
         if max_device_index < 1:
             raise ValueError("max_device_index must be at least 1")
@@ -221,6 +241,25 @@ class CameraManager:
             raise ValueError("probe_read_attempts must be at least 1")
         if read_failure_threshold < 1:
             raise ValueError("read_failure_threshold must be at least 1")
+        if initial_validation_attempts < 1:
+            raise ValueError("initial_validation_attempts must be at least 1")
+        if not 1 <= initial_valid_frame_count <= initial_validation_attempts:
+            raise ValueError(
+                "initial_valid_frame_count must be between 1 and "
+                "initial_validation_attempts"
+            )
+        if slow_read_threshold < 1:
+            raise ValueError("slow_read_threshold must be at least 1")
+        if abnormal_read_latency_seconds <= 0:
+            raise ValueError("abnormal_read_latency_seconds must be positive")
+        if not 0 < low_fps_ratio < 1:
+            raise ValueError("low_fps_ratio must be between 0 and 1")
+        if low_fps_window_seconds <= 0:
+            raise ValueError("low_fps_window_seconds must be positive")
+        if not recovery_backoff_seconds or any(
+            delay <= 0 for delay in recovery_backoff_seconds
+        ):
+            raise ValueError("recovery_backoff_seconds must contain positive delays")
 
         self._capture_factory = capture_factory or _opencv_capture_factory
         self._jpeg_encoder = jpeg_encoder or _opencv_jpeg_encoder
@@ -228,7 +267,16 @@ class CameraManager:
         self._max_device_index = max_device_index
         self._probe_read_attempts = probe_read_attempts
         self._read_failure_threshold = read_failure_threshold
+        self._initial_validation_attempts = initial_validation_attempts
+        self._initial_valid_frame_count = initial_valid_frame_count
+        self._slow_read_threshold = slow_read_threshold
+        self._abnormal_read_latency_seconds = abnormal_read_latency_seconds
+        self._low_fps_ratio = low_fps_ratio
+        self._low_fps_window_seconds = low_fps_window_seconds
+        self._recovery_backoff_seconds = recovery_backoff_seconds
         self._thread_join_timeout_seconds = thread_join_timeout_seconds
+        self._monotonic = monotonic or time.monotonic
+        self._wall_clock = wall_clock or time.time
         self._dependency_available = cv2 is not None or capture_factory is not None
 
         self._control_lock = threading.RLock()
@@ -242,6 +290,8 @@ class CameraManager:
         self._stop_event: threading.Event | None = None
         self._generation = 0
         self._opened = False
+        self._healthy = False
+        self._recovering = False
         self._closed = False
         self._last_stop_clean = True
 
@@ -252,6 +302,9 @@ class CameraManager:
         self._height: int | None = None
         self._reported_fps: float | None = None
         self._actual_fps: float | None = None
+        self._backend_name: str | None = None
+        self._fourcc: str | None = None
+        self._recovery_count = 0
         self._latest_frame: Any = None
         self._latest_jpeg: bytes | None = None
         self._frame_sequence = 0
@@ -286,7 +339,10 @@ class CameraManager:
             raise ValueError(
                 f"Camera height must be between 1 and {MAX_CAMERA_HEIGHT} pixels"
             )
-        if not math.isfinite(normalized_fps) or not 0 < normalized_fps <= MAX_CAMERA_FPS:
+        if (
+            not math.isfinite(normalized_fps)
+            or not 0 < normalized_fps <= MAX_CAMERA_FPS
+        ):
             raise ValueError(
                 f"Camera FPS must be greater than 0 and at most {MAX_CAMERA_FPS:g}"
             )
@@ -295,9 +351,74 @@ class CameraManager:
     @staticmethod
     def _frame_dimensions(frame: Any) -> tuple[int | None, int | None]:
         shape = getattr(frame, "shape", None)
-        if isinstance(shape, tuple) and len(shape) >= 2:
-            return int(shape[1]), int(shape[0])
+        if isinstance(shape, (tuple, list)) and len(shape) >= 2:
+            try:
+                width = int(shape[1])
+                height = int(shape[0])
+            except (TypeError, ValueError):
+                return None, None
+            if width > 0 and height > 0:
+                return width, height
         return None, None
+
+    @classmethod
+    def _valid_frame(cls, readable: bool, frame: Any) -> bool:
+        if not readable or frame is None:
+            return False
+        size = getattr(frame, "size", None)
+        if size is not None:
+            try:
+                if int(size) <= 0:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        width, height = cls._frame_dimensions(frame)
+        return width is not None and height is not None
+
+    @staticmethod
+    def _capture_backend_name(
+        capture: VideoCaptureLike,
+        fallback: CameraBackend,
+    ) -> str:
+        getter = getattr(capture, "getBackendName", None)
+        if callable(getter):
+            try:
+                name = str(getter()).strip()
+            except Exception:
+                logger.debug("Unable to read OpenCV backend name", exc_info=True)
+            else:
+                if name:
+                    return name
+        return fallback.key.upper()
+
+    @classmethod
+    def _capture_fourcc(cls, capture: VideoCaptureLike) -> str | None:
+        raw = cls._capture_property(capture, CAP_PROP_FOURCC)
+        if raw is None:
+            return None
+        value = int(round(raw))
+        decoded = "".join(chr((value >> (8 * offset)) & 0xFF) for offset in range(4))
+        return decoded if decoded.isprintable() and decoded.strip("\x00 ") else None
+
+    def _slow_read_limit(self, expected_fps: float | None) -> float:
+        if expected_fps is None:
+            return self._abnormal_read_latency_seconds
+        # Permit several expected frame periods and preserve genuinely low-FPS devices,
+        # while still classifying repeated ~1 second reads from a nominal 30 FPS camera.
+        adaptive = min(1.5, 5.0 / expected_fps)
+        return max(self._abnormal_read_latency_seconds, adaptive)
+
+    @staticmethod
+    def _settings_match(
+        requested: CameraSettings,
+        actual: ActiveCameraSettings,
+    ) -> bool:
+        return (
+            actual.width == requested.width
+            and actual.height == requested.height
+            and actual.fps is not None
+            and abs(actual.fps - requested.fps) < 0.01
+        )
 
     @staticmethod
     def _capture_property(
@@ -326,14 +447,18 @@ class CameraManager:
         frame_width, frame_height = self._frame_dimensions(verified_frame)
         return ActiveCameraSettings(
             width=(
-                int(round(reported_width))
-                if reported_width is not None
-                else frame_width
+                frame_width
+                if frame_width is not None
+                else (
+                    int(round(reported_width)) if reported_width is not None else None
+                )
             ),
             height=(
-                int(round(reported_height))
-                if reported_height is not None
-                else frame_height
+                frame_height
+                if frame_height is not None
+                else (
+                    int(round(reported_height)) if reported_height is not None else None
+                )
             ),
             fps=reported_fps,
         )
@@ -366,34 +491,131 @@ class CameraManager:
         device: CameraDevice,
         *,
         requested: CameraSettings | None = None,
-        verify_frame: bool = False,
-    ) -> tuple[VideoCaptureLike, ActiveCameraSettings]:
+        reason: str,
+        cancel_event: threading.Event | None = None,
+    ) -> OpenedCapture:
         capture: VideoCaptureLike | None = None
+        open_started = self._monotonic()
+        logger.info(
+            "Camera open attempt: reason=%s id=%s index=%d backend=%s requested=%s",
+            reason,
+            device.device_id,
+            device.index,
+            device.backend.key,
+            requested.as_dict() if requested is not None else None,
+        )
         try:
             capture = self._capture_factory(device.index, device.backend.code)
-            if not capture.isOpened():
+            opened = bool(capture.isOpened())
+            backend_name = self._capture_backend_name(capture, device.backend)
+            logger.info(
+                "Camera handle created: reason=%s id=%s is_opened=%s backend=%s",
+                reason,
+                device.device_id,
+                opened,
+                backend_name,
+            )
+            if not opened:
                 raise CameraOpenError(
                     f"Unable to open {device.name} with {device.backend.name}"
                 )
             if requested is not None:
                 self._apply_capture_settings(capture, requested)
 
+            before_validation = self._read_active_settings(capture)
+            expected_fps = before_validation.fps or (
+                requested.fps if requested is not None else None
+            )
+            slow_limit = self._slow_read_limit(expected_fps)
             verified_frame = None
-            if verify_frame:
-                readable, verified_frame = capture.read()
-                if not readable or verified_frame is None:
-                    raise CameraOpenError(
-                        "Camera did not produce a frame after applying settings"
-                    )
+            valid_frames = 0
+            normal_latency_frames = 0
+            slow_reads = 0
+            read_latencies: list[float] = []
+            first_frame_latency: float | None = None
+            last_read_error: Exception | None = None
+            for _ in range(self._initial_validation_attempts):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CameraOpenError("Camera open was cancelled")
+                read_started = self._monotonic()
+                try:
+                    readable, frame = capture.read()
+                except Exception as exc:
+                    readable, frame = False, None
+                    last_read_error = exc
+                latency = max(0.0, self._monotonic() - read_started)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CameraOpenError("Camera open was cancelled")
+                read_latencies.append(latency)
+                valid = self._valid_frame(readable, frame)
+                if latency > slow_limit:
+                    slow_reads += 1
+                elif valid:
+                    normal_latency_frames += 1
+                if valid:
+                    valid_frames += 1
+                    verified_frame = frame
+                    if first_frame_latency is None:
+                        first_frame_latency = max(
+                            0.0,
+                            self._monotonic() - open_started,
+                        )
+                if (
+                    valid_frames >= self._initial_valid_frame_count
+                    and normal_latency_frames >= 1
+                ):
+                    break
+
+            latency_summary = [round(value * 1000.0, 1) for value in read_latencies]
+            if slow_reads >= self._slow_read_threshold:
+                raise CameraOpenError(
+                    "Camera initial frame reads were repeatedly too slow "
+                    f"(latencies_ms={latency_summary}, limit_ms={slow_limit * 1000.0:.1f})"
+                )
+            if (
+                valid_frames < self._initial_valid_frame_count
+                or normal_latency_frames < 1
+                or verified_frame is None
+                or first_frame_latency is None
+            ):
+                detail = f": {last_read_error}" if last_read_error is not None else ""
+                raise CameraOpenError(
+                    "Camera did not produce enough valid initial frames "
+                    f"({valid_frames}/{self._initial_valid_frame_count}, "
+                    f"latencies_ms={latency_summary}){detail}"
+                )
 
             # VideoCapture.set() is advisory on several backends. CAP_PROP values are
-            # therefore read only after all requested properties (and the verification
-            # frame, when reconfiguring) have been applied.
+            # therefore read after all requested properties and validation reads.
             actual = self._read_active_settings(
                 capture,
                 verified_frame=verified_frame,
             )
-            return capture, actual
+            fourcc = self._capture_fourcc(capture)
+            if requested is not None and not self._settings_match(requested, actual):
+                logger.warning(
+                    "Camera driver adjusted requested format: id=%s requested=%s reported=%s",
+                    device.device_id,
+                    requested.as_dict(),
+                    actual.as_dict(),
+                )
+            logger.info(
+                "Camera validated: reason=%s id=%s backend=%s reported=%s fourcc=%s "
+                "first_frame_ms=%.1f initial_read_ms=%s",
+                reason,
+                device.device_id,
+                backend_name,
+                actual.as_dict(),
+                fourcc,
+                first_frame_latency * 1000.0,
+                latency_summary,
+            )
+            return OpenedCapture(
+                capture=capture,
+                active_settings=actual,
+                backend_name=backend_name,
+                fourcc=fourcc,
+            )
         except CameraOpenError:
             if capture is not None:
                 self._safe_release(capture)
@@ -407,21 +629,25 @@ class CameraManager:
         self,
         *,
         device: CameraDevice,
-        capture: VideoCaptureLike,
-        active_settings: ActiveCameraSettings,
+        opened_capture: OpenedCapture,
     ) -> None:
         stop_event = threading.Event()
+        capture = opened_capture.capture
         with self._frame_condition:
             self._generation += 1
             generation = self._generation
             self._capture = capture
             self._stop_event = stop_event
             self._opened = True
-            self._active_settings = active_settings
-            self._width = active_settings.width
-            self._height = active_settings.height
-            self._reported_fps = active_settings.fps
+            self._healthy = True
+            self._recovering = False
+            self._active_settings = opened_capture.active_settings
+            self._width = opened_capture.active_settings.width
+            self._height = opened_capture.active_settings.height
+            self._reported_fps = opened_capture.active_settings.fps
             self._actual_fps = None
+            self._backend_name = opened_capture.backend_name
+            self._fourcc = opened_capture.fourcc
             self._latest_frame = None
             self._latest_jpeg = None
             self._last_frame_timestamp = None
@@ -439,16 +665,73 @@ class CameraManager:
             self._capture_thread = capture_thread
         capture_thread.start()
 
+    def _start_recovery_worker_locked(
+        self,
+        *,
+        device: CameraDevice,
+        error: str,
+    ) -> None:
+        stop_event = threading.Event()
+        with self._frame_condition:
+            generation = self._generation
+            self._capture = None
+            self._stop_event = stop_event
+            self._opened = False
+            self._healthy = False
+            self._recovering = True
+            self._active_settings = None
+            self._width = None
+            self._height = None
+            self._reported_fps = None
+            self._actual_fps = None
+            self._backend_name = None
+            self._fourcc = None
+            self._latest_frame = None
+            self._latest_jpeg = None
+            self._last_frame_timestamp = None
+            self._last_frame_monotonic = None
+            self._frame_times.clear()
+            self._last_error = error
+            self._recovery_count += 1
+            recovery_count = self._recovery_count
+
+        capture_thread = threading.Thread(
+            target=self._capture_loop,
+            args=(None, stop_event, generation, error),
+            name=f"camera-capture-{device.backend.key}-{device.index}",
+            daemon=True,
+        )
+        with self._frame_condition:
+            self._capture_thread = capture_thread
+            self._frame_condition.notify_all()
+        logger.warning(
+            "Camera recovery scheduled: count=%d id=%s reason=%s",
+            recovery_count,
+            device.device_id,
+            error,
+        )
+        capture_thread.start()
+
     def _probe(self, *, index: int, backend: CameraBackend) -> bool:
         capture: VideoCaptureLike | None = None
         try:
             capture = self._capture_factory(index, backend.code)
             if not capture.isOpened():
                 return False
+            reported_fps = self._capture_property(capture, CAP_PROP_FPS)
+            slow_limit = self._slow_read_limit(reported_fps)
             for _ in range(self._probe_read_attempts):
+                read_started = self._monotonic()
                 readable, frame = capture.read()
-                if readable and frame is not None:
+                latency = max(0.0, self._monotonic() - read_started)
+                if self._valid_frame(readable, frame) and latency <= slow_limit:
                     return True
+            logger.debug(
+                "Camera probe opened but did not produce a healthy frame: "
+                "backend=%s index=%d",
+                backend.key,
+                index,
+            )
             return False
         except Exception:
             logger.debug(
@@ -467,9 +750,7 @@ class CameraManager:
 
         with self._control_lock:
             if not self._dependency_available:
-                message = (
-                    "OpenCV is not installed. Install the server requirements to use cameras."
-                )
+                message = "OpenCV is not installed. Install the server requirements to use cameras."
                 with self._frame_condition:
                     self._available_devices = ()
                     self._devices_enumerated = True
@@ -565,40 +846,51 @@ class CameraManager:
                     if self._settings_explicit and previous_device == device
                     else None
                 )
+                open_reason = (
+                    "initial_startup" if previous_device is None else "explicit_reopen"
+                )
 
             self._stop_locked(clear_error=False)
             with self._frame_condition:
                 if not self._last_stop_clean:
                     raise CameraOpenError(
-                        self._last_error or "Previous camera capture did not stop safely"
+                        self._last_error
+                        or "Previous camera capture did not stop safely"
                     )
             with self._frame_condition:
                 self._selected_device = device
                 self._last_error = None
 
             try:
-                capture, active_settings = self._open_capture(
+                opened_capture = self._open_capture(
                     device,
                     requested=requested,
+                    reason=open_reason,
                 )
             except CameraOpenError as exc:
                 with self._frame_condition:
                     self._last_error = str(exc)
+                self._start_recovery_worker_locked(
+                    device=device,
+                    error=f"Initial camera open failed: {exc}",
+                )
                 raise
 
             with self._frame_condition:
                 if requested is None:
-                    self._requested_settings = active_settings.as_request()
+                    self._requested_settings = (
+                        opened_capture.active_settings.as_request()
+                    )
                     self._settings_explicit = False
             self._start_capture_locked(
                 device=device,
-                capture=capture,
-                active_settings=active_settings,
+                opened_capture=opened_capture,
             )
             logger.info(
-                "Camera opened: id=%s backend=%s index=%d",
+                "Camera opened: reason=%s id=%s backend=%s index=%d",
+                open_reason,
                 device.device_id,
-                device.backend.name,
+                opened_capture.backend_name,
                 device.index,
             )
             return self.status()
@@ -657,13 +949,14 @@ class CameraManager:
                     self._requested_settings = previous_requested
                     self._settings_explicit = previous_explicit
                     raise CameraReconfigureError(
-                        self._last_error or "Previous camera capture did not stop safely"
+                        self._last_error
+                        or "Previous camera capture did not stop safely"
                     )
             try:
-                capture, active_settings = self._open_capture(
+                opened_capture = self._open_capture(
                     device,
                     requested=requested,
-                    verify_frame=True,
+                    reason="settings_change",
                 )
             except CameraOpenError as update_error:
                 rollback_requested = (
@@ -672,10 +965,10 @@ class CameraManager:
                     else None
                 ) or previous_requested
                 try:
-                    rollback_capture, rollback_active = self._open_capture(
+                    rollback_opened = self._open_capture(
                         device,
                         requested=rollback_requested,
-                        verify_frame=True,
+                        reason="settings_rollback",
                     )
                 except CameraOpenError as rollback_error:
                     message = (
@@ -687,6 +980,10 @@ class CameraManager:
                         self._settings_explicit = previous_explicit
                         self._last_error = message
                         self._frame_condition.notify_all()
+                    self._start_recovery_worker_locked(
+                        device=device,
+                        error=message,
+                    )
                     raise CameraReconfigureError(message) from update_error
 
                 with self._frame_condition:
@@ -694,8 +991,7 @@ class CameraManager:
                     self._settings_explicit = previous_explicit
                 self._start_capture_locked(
                     device=device,
-                    capture=rollback_capture,
-                    active_settings=rollback_active,
+                    opened_capture=rollback_opened,
                 )
                 message = (
                     f"Unable to apply camera settings: {update_error}. "
@@ -709,57 +1005,165 @@ class CameraManager:
                 self._settings_explicit = True
             self._start_capture_locked(
                 device=device,
-                capture=capture,
-                active_settings=active_settings,
+                opened_capture=opened_capture,
             )
             logger.info(
                 "Camera settings applied: id=%s requested=%s actual=%s",
                 device.device_id,
                 requested.as_dict(),
-                active_settings.as_dict(),
+                opened_capture.active_settings.as_dict(),
             )
             return self.get_settings()
 
     def _capture_loop(
         self,
-        capture: VideoCaptureLike,
+        capture: VideoCaptureLike | None,
         stop_event: threading.Event,
         generation: int,
+        recovery_reason: str | None = None,
     ) -> None:
+        current_capture = capture
+        current_generation = generation
+        if current_capture is None:
+            recovered = self._recover_in_capture_loop(
+                capture=None,
+                stop_event=stop_event,
+                generation=current_generation,
+                reason=recovery_reason or "Camera open failed",
+            )
+            if recovered is None:
+                return
+            current_capture, current_generation = recovered
+
         consecutive_failures = 0
+        consecutive_slow_reads = 0
+        health_frame_times: deque[float] = deque()
+        session_started = self._monotonic()
+        last_slow_log: float | None = None
         while not stop_event.is_set():
+            read_started = self._monotonic()
             try:
-                readable, frame = capture.read()
+                readable, frame = current_capture.read()
             except Exception as exc:
                 readable, frame = False, None
                 read_exception = exc
             else:
                 read_exception = None
+            read_completed = self._monotonic()
+            read_latency = max(0.0, read_completed - read_started)
 
             if stop_event.is_set():
                 break
 
-            if not readable or frame is None:
-                consecutive_failures += 1
-                if consecutive_failures >= self._read_failure_threshold:
-                    detail = (
-                        f": {read_exception}" if read_exception is not None else ""
+            with self._frame_condition:
+                if (
+                    self._capture is not current_capture
+                    or self._generation != current_generation
+                ):
+                    break
+                expected_fps = self._reported_fps
+            slow_limit = self._slow_read_limit(expected_fps)
+            slow_read = read_latency > slow_limit
+            valid_frame = self._valid_frame(readable, frame)
+
+            if slow_read:
+                consecutive_slow_reads += 1
+                if last_slow_log is None or read_completed - last_slow_log >= 30.0:
+                    logger.warning(
+                        "Abnormal camera read latency: generation=%d latency_ms=%.1f "
+                        "limit_ms=%.1f consecutive=%d",
+                        current_generation,
+                        read_latency * 1000.0,
+                        slow_limit * 1000.0,
+                        consecutive_slow_reads,
                     )
-                    with self._frame_condition:
-                        if self._capture is capture and self._generation == generation:
-                            self._last_error = (
-                                "Camera frame read failed repeatedly"
-                                f" ({consecutive_failures} attempts){detail}"
-                            )
-                            self._frame_condition.notify_all()
+                    last_slow_log = read_completed
+            else:
+                consecutive_slow_reads = 0
+
+            if not valid_frame:
+                consecutive_failures += 1
+            else:
+                consecutive_failures = 0
+
+            unhealthy_reason: str | None = None
+            if consecutive_slow_reads >= self._slow_read_threshold:
+                unhealthy_reason = (
+                    "Camera reads were repeatedly too slow "
+                    f"({consecutive_slow_reads} reads, last={read_latency * 1000.0:.1f} ms, "
+                    f"limit={slow_limit * 1000.0:.1f} ms)"
+                )
+            elif consecutive_failures >= self._read_failure_threshold:
+                detail = f": {read_exception}" if read_exception is not None else ""
+                unhealthy_reason = (
+                    "Camera frame read failed repeatedly "
+                    f"({consecutive_failures} attempts){detail}"
+                )
+
+            if unhealthy_reason is not None:
+                recovered = self._recover_in_capture_loop(
+                    capture=current_capture,
+                    stop_event=stop_event,
+                    generation=current_generation,
+                    reason=unhealthy_reason,
+                )
+                if recovered is None:
+                    return
+                current_capture, current_generation = recovered
+                consecutive_failures = 0
+                consecutive_slow_reads = 0
+                health_frame_times.clear()
+                session_started = self._monotonic()
+                last_slow_log = None
+                continue
+
+            if not valid_frame:
                 stop_event.wait(0.03)
                 continue
 
-            consecutive_failures = 0
-            captured_at = time.time()
-            captured_monotonic = time.monotonic()
+            captured_at = self._wall_clock()
+            captured_monotonic = read_completed
+            health_frame_times.append(captured_monotonic)
+            health_cutoff = captured_monotonic - self._low_fps_window_seconds
+            while health_frame_times and health_frame_times[0] < health_cutoff:
+                health_frame_times.popleft()
+
+            if (
+                expected_fps is not None
+                and expected_fps >= 5.0
+                and captured_monotonic - session_started >= self._low_fps_window_seconds
+                and len(health_frame_times) >= 2
+            ):
+                health_span = health_frame_times[-1] - health_frame_times[0]
+                if health_span >= self._low_fps_window_seconds * 0.8:
+                    health_fps = (len(health_frame_times) - 1) / health_span
+                    if health_fps < expected_fps * self._low_fps_ratio:
+                        unhealthy_reason = (
+                            "Camera capture FPS remained abnormally low "
+                            f"(measured={health_fps:.2f}, reported={expected_fps:.2f}, "
+                            f"window={health_span:.1f}s)"
+                        )
+                        recovered = self._recover_in_capture_loop(
+                            capture=current_capture,
+                            stop_event=stop_event,
+                            generation=current_generation,
+                            reason=unhealthy_reason,
+                        )
+                        if recovered is None:
+                            return
+                        current_capture, current_generation = recovered
+                        consecutive_failures = 0
+                        consecutive_slow_reads = 0
+                        health_frame_times.clear()
+                        session_started = self._monotonic()
+                        last_slow_log = None
+                        continue
+
             with self._frame_condition:
-                if self._capture is not capture or self._generation != generation:
+                if (
+                    self._capture is not current_capture
+                    or self._generation != current_generation
+                ):
                     break
                 self._frame_sequence += 1
                 frame_sequence = self._frame_sequence
@@ -781,18 +1185,204 @@ class CameraManager:
                 jpeg = self._jpeg_encoder(frame)
             except Exception as exc:
                 with self._frame_condition:
-                    if self._capture is capture and self._generation == generation:
+                    if (
+                        self._capture is current_capture
+                        and self._generation == current_generation
+                    ):
                         self._last_error = f"Camera preview encoding failed: {exc}"
                         self._frame_condition.notify_all()
                 continue
 
             with self._frame_condition:
-                if self._capture is not capture or self._generation != generation:
+                if (
+                    self._capture is not current_capture
+                    or self._generation != current_generation
+                ):
                     break
                 self._latest_jpeg = jpeg
                 self._jpeg_sequence = frame_sequence
                 self._last_error = None
                 self._frame_condition.notify_all()
+
+    def _acquire_control_until_stopped(self, stop_event: threading.Event) -> bool:
+        while not stop_event.is_set():
+            if self._control_lock.acquire(timeout=0.05):
+                return True
+        return False
+
+    def _recover_in_capture_loop(
+        self,
+        *,
+        capture: VideoCaptureLike | None,
+        stop_event: threading.Event,
+        generation: int,
+        reason: str,
+    ) -> tuple[VideoCaptureLike, int] | None:
+        current_thread = threading.current_thread()
+        if not self._acquire_control_until_stopped(stop_event):
+            return None
+        try:
+            with self._frame_condition:
+                if (
+                    self._closed
+                    or stop_event.is_set()
+                    or self._capture_thread is not current_thread
+                    or self._generation != generation
+                ):
+                    return None
+                device = self._selected_device
+                if device is None:
+                    return None
+                if capture is not None:
+                    if self._capture is not capture:
+                        return None
+                    self._generation += 1
+                    generation = self._generation
+                    self._capture = None
+                    self._opened = False
+                    self._healthy = False
+                    self._recovering = True
+                    self._active_settings = None
+                    self._width = None
+                    self._height = None
+                    self._reported_fps = None
+                    self._actual_fps = None
+                    self._latest_frame = None
+                    self._latest_jpeg = None
+                    self._last_frame_timestamp = None
+                    self._last_frame_monotonic = None
+                    self._frame_times.clear()
+                    self._last_error = reason
+                    self._recovery_count += 1
+                    recovery_count = self._recovery_count
+                    self._frame_condition.notify_all()
+                else:
+                    recovery_count = self._recovery_count
+
+            if capture is not None:
+                release_error = self._safe_release(capture)
+                if release_error is not None:
+                    with self._frame_condition:
+                        self._last_error = f"{reason}; {release_error}"
+                        self._frame_condition.notify_all()
+        finally:
+            self._control_lock.release()
+
+        logger.warning(
+            "Camera unhealthy; starting recovery: count=%d generation=%d id=%s reason=%s",
+            recovery_count,
+            generation,
+            device.device_id,
+            reason,
+        )
+
+        attempt = 0
+        while not stop_event.is_set():
+            delay = self._recovery_backoff_seconds[
+                min(attempt, len(self._recovery_backoff_seconds) - 1)
+            ]
+            attempt += 1
+            logger.info(
+                "Camera recovery waiting: count=%d attempt=%d delay_seconds=%.2f id=%s",
+                recovery_count,
+                attempt,
+                delay,
+                device.device_id,
+            )
+            if stop_event.wait(delay):
+                return None
+
+            if not self._acquire_control_until_stopped(stop_event):
+                return None
+            try:
+                with self._frame_condition:
+                    if (
+                        self._closed
+                        or stop_event.is_set()
+                        or self._capture_thread is not current_thread
+                        or self._generation != generation
+                        or self._selected_device != device
+                    ):
+                        return None
+                    requested = (
+                        self._requested_settings if self._settings_explicit else None
+                    )
+                try:
+                    opened_capture = self._open_capture(
+                        device,
+                        requested=requested,
+                        reason="recovery",
+                        cancel_event=stop_event,
+                    )
+                except CameraOpenError as exc:
+                    if stop_event.is_set():
+                        return None
+                    message = f"Camera recovery attempt {attempt} failed: {exc}"
+                    with self._frame_condition:
+                        if (
+                            self._capture_thread is current_thread
+                            and self._generation == generation
+                        ):
+                            self._last_error = message
+                            self._frame_condition.notify_all()
+                    logger.warning(
+                        "Camera recovery failed: count=%d attempt=%d id=%s error=%s",
+                        recovery_count,
+                        attempt,
+                        device.device_id,
+                        exc,
+                    )
+                    continue
+
+                with self._frame_condition:
+                    stale = (
+                        self._closed
+                        or stop_event.is_set()
+                        or self._capture_thread is not current_thread
+                        or self._generation != generation
+                        or self._selected_device != device
+                    )
+                    if not stale:
+                        self._capture = opened_capture.capture
+                        self._opened = True
+                        self._healthy = True
+                        self._recovering = False
+                        self._active_settings = opened_capture.active_settings
+                        self._width = opened_capture.active_settings.width
+                        self._height = opened_capture.active_settings.height
+                        self._reported_fps = opened_capture.active_settings.fps
+                        self._actual_fps = None
+                        self._backend_name = opened_capture.backend_name
+                        self._fourcc = opened_capture.fourcc
+                        self._latest_frame = None
+                        self._latest_jpeg = None
+                        self._last_frame_timestamp = None
+                        self._last_frame_monotonic = None
+                        self._frame_times.clear()
+                        self._last_error = None
+                        if not self._settings_explicit:
+                            self._requested_settings = (
+                                opened_capture.active_settings.as_request()
+                            )
+                        self._frame_condition.notify_all()
+                if stale:
+                    self._safe_release(opened_capture.capture)
+                    return None
+
+                logger.info(
+                    "Camera recovery succeeded: count=%d attempt=%d generation=%d "
+                    "id=%s backend=%s",
+                    recovery_count,
+                    attempt,
+                    generation,
+                    device.device_id,
+                    opened_capture.backend_name,
+                )
+                return opened_capture.capture, generation
+            finally:
+                self._control_lock.release()
+
+        return None
 
     def _stop_locked(self, *, clear_error: bool) -> dict[str, Any]:
         with self._frame_condition:
@@ -805,11 +1395,15 @@ class CameraManager:
             self._capture = None
             self._capture_thread = None
             self._opened = False
+            self._healthy = False
+            self._recovering = False
             self._active_settings = None
             self._width = None
             self._height = None
             self._reported_fps = None
             self._actual_fps = None
+            self._backend_name = None
+            self._fourcc = None
             self._latest_frame = None
             self._latest_jpeg = None
             self._last_frame_timestamp = None
@@ -821,15 +1415,30 @@ class CameraManager:
 
         if stop_event is not None:
             stop_event.set()
-        release_error = self._safe_release(capture) if capture is not None else None
+        release_error: str | None = None
         if (
             capture_thread is not None
             and capture_thread is not threading.current_thread()
             and capture_thread.is_alive()
         ):
             capture_thread.join(timeout=self._thread_join_timeout_seconds)
+        if (
+            capture_thread is not None
+            and capture_thread.is_alive()
+            and capture is not None
+        ):
+            # Most drivers return from read() after stop_event is set. Release is only
+            # used as an unblock fallback after the cooperative join timed out.
+            release_error = self._safe_release(capture)
+            capture = None
+            if capture_thread is not threading.current_thread():
+                capture_thread.join(timeout=self._thread_join_timeout_seconds)
+        if capture is not None:
+            release_error = self._safe_release(capture)
         if capture_thread is not None and capture_thread.is_alive():
-            release_error = release_error or "Camera capture thread did not stop in time"
+            release_error = (
+                release_error or "Camera capture thread did not stop in time"
+            )
             logger.warning("Camera capture thread did not stop before timeout")
         with self._frame_condition:
             self._last_stop_clean = release_error is None
@@ -848,16 +1457,19 @@ class CameraManager:
     def close(self) -> None:
         """Release camera resources during application shutdown."""
 
+        with self._frame_condition:
+            self._closed = True
+            stop_event = self._stop_event
+            self._frame_condition.notify_all()
+        if stop_event is not None:
+            stop_event.set()
         with self._control_lock:
-            with self._frame_condition:
-                self._closed = True
-                self._frame_condition.notify_all()
             self._stop_locked(clear_error=True)
 
     def status(self) -> dict[str, Any]:
         with self._frame_condition:
             age_seconds = (
-                max(0.0, time.monotonic() - self._last_frame_monotonic)
+                max(0.0, self._monotonic() - self._last_frame_monotonic)
                 if self._last_frame_monotonic is not None
                 else None
             )
@@ -868,6 +1480,10 @@ class CameraManager:
                     else None
                 ),
                 "opened": self._opened,
+                "healthy": self._healthy,
+                "recovering": self._recovering,
+                "backend": self._backend_name,
+                "fourcc": self._fourcc,
                 "width": self._width,
                 "height": self._height,
                 "reported_fps": (
@@ -876,17 +1492,17 @@ class CameraManager:
                     else None
                 ),
                 "actual_fps": (
-                    round(self._actual_fps, 2)
-                    if self._actual_fps is not None
-                    else None
+                    round(self._actual_fps, 2) if self._actual_fps is not None else None
                 ),
                 "measured_fps": (
-                    round(self._actual_fps, 2)
-                    if self._actual_fps is not None
-                    else None
+                    round(self._actual_fps, 2) if self._actual_fps is not None else None
+                ),
+                "capture_fps": (
+                    round(self._actual_fps, 2) if self._actual_fps is not None else None
                 ),
                 "settings": self.get_settings(),
                 "generation": self._generation,
+                "recovery_count": self._recovery_count,
                 "frame_sequence": self._frame_sequence,
                 "last_frame_at": _utc_iso(self._last_frame_timestamp),
                 "last_frame_age_seconds": (
@@ -988,10 +1604,7 @@ class CameraManager:
                 ),
                 timeout=timeout_seconds,
             )
-            if (
-                self._latest_jpeg is None
-                or self._jpeg_sequence <= after_sequence
-            ):
+            if self._latest_jpeg is None or self._jpeg_sequence <= after_sequence:
                 return None
             return self._jpeg_sequence, self._latest_jpeg
 

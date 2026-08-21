@@ -65,6 +65,41 @@ def metadata(
     )
 
 
+def attributed_observation(
+    mask: np.ndarray,
+    *,
+    color_index: int,
+    color_confidence: float,
+    type_index: int,
+    type_confidence: float,
+) -> LaneObservation:
+    cv2 = pytest.importorskip("cv2")
+    attribute_width = mask.shape[1] // 2
+    attribute_height = mask.shape[0] // 2
+    valid = cv2.resize(
+        mask.astype(np.uint8),
+        (attribute_width, attribute_height),
+        interpolation=cv2.INTER_NEAREST,
+    ).astype(np.bool_)
+    color_map = np.full(valid.shape, 255, dtype=np.uint8)
+    color_map[valid] = color_index
+    color_scores = np.zeros(valid.shape, dtype=np.float32)
+    color_scores[valid] = color_confidence
+    type_map = np.full(valid.shape, 255, dtype=np.uint8)
+    type_map[valid] = type_index
+    type_scores = np.zeros(valid.shape, dtype=np.float32)
+    type_scores[valid] = type_confidence
+    return LaneObservation(
+        mask=mask,
+        color_map=color_map,
+        color_confidence=color_scores,
+        color_classes=("blue", "white", "yellow"),
+        type_map=type_map,
+        type_confidence=type_scores,
+        type_classes=("dotted", "solid"),
+    )
+
+
 def test_spatial_fit_removes_fragments_without_mutating_raw_mask() -> None:
     corrector = PolynomialLaneCorrector(correction_config())
     raw_mask = lane_mask(include_noise=True)
@@ -169,6 +204,43 @@ def test_generation_and_abrupt_scene_change_reset_track_history() -> None:
     assert abrupt.track_count == 1
     assert abrupt.curves[0].age == 1
     assert abrupt.curves[0].missed_frames == 0
+
+
+def test_geometry_aggregates_attributes_and_smooths_one_frame_misclassification() -> None:
+    corrector = PolynomialLaneCorrector(correction_config())
+    mask = lane_mask(bases=(205,))
+
+    for sequence in range(1, 4):
+        stable = corrector.process(
+            attributed_observation(
+                mask,
+                color_index=1,
+                color_confidence=0.94,
+                type_index=1,
+                type_confidence=0.91,
+            ),
+            metadata(sequence),
+        )
+
+    noisy = corrector.process(
+        attributed_observation(
+            mask,
+            color_index=2,
+            color_confidence=0.55,
+            type_index=0,
+            type_confidence=0.54,
+        ),
+        metadata(4),
+    )
+
+    assert stable.track_count == 1
+    assert stable.curves[0].color == "white"
+    assert stable.curves[0].color_confidence == pytest.approx(0.94, abs=0.02)
+    assert stable.curves[0].lane_type == "solid"
+    assert stable.curves[0].type_confidence == pytest.approx(0.91, abs=0.02)
+    assert noisy.curves[0].track_id == stable.curves[0].track_id
+    assert noisy.curves[0].color == "white"
+    assert noisy.curves[0].lane_type == "solid"
 
 
 def test_invalid_observation_is_rejected() -> None:

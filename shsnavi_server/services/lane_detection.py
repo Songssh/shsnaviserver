@@ -74,6 +74,7 @@ class LaneDetectionResult:
     correction_ms: float | None
     overlay_ms: float
     processing_ms: float
+    prediction: LanePrediction | None = None
 
 
 def _opencv_jpeg_encoder(frame: np.ndarray) -> bytes:
@@ -241,6 +242,9 @@ class LaneDetectionService:
                 "device": description.get("device", "cpu"),
                 "input_size": description.get("input_size"),
                 "threshold": description.get("threshold"),
+                "outputs": description.get("outputs"),
+                "stage": description.get("stage"),
+                "threshold_calibrated": description.get("threshold_calibrated"),
                 "model_load_ms": self._rounded_metric(
                     description.get("model_load_ms")
                 ),
@@ -264,6 +268,7 @@ class LaneDetectionService:
                     if result is not None and result.correction is not None
                     else 0
                 ),
+                "lanes": self._serialize_lanes(result),
                 "overlay_ms": (
                     round(result.overlay_ms, 2) if result is not None else None
                 ),
@@ -443,7 +448,16 @@ class LaneDetectionService:
                         correction_started = time.perf_counter()
                         height, width = frame.frame.shape[:2]
                         correction = self._corrector.process(
-                            LaneObservation(mask=prediction.mask),
+                            LaneObservation(
+                                mask=prediction.mask,
+                                lane_probability=prediction.lane_probability,
+                                color_map=prediction.color_map,
+                                color_confidence=prediction.color_confidence,
+                                color_classes=prediction.color_classes,
+                                type_map=prediction.type_map,
+                                type_confidence=prediction.type_confidence,
+                                type_classes=prediction.type_classes,
+                            ),
                             LaneFrameMetadata(
                                 source_sequence=frame.sequence,
                                 camera_generation=frame.generation,
@@ -507,6 +521,7 @@ class LaneDetectionService:
                     correction_ms=correction_ms,
                     overlay_ms=overlay_ms,
                     processing_ms=processing_ms,
+                    prediction=prediction,
                 )
                 with self._condition:
                     if (
@@ -603,3 +618,34 @@ class LaneDetectionService:
             "threshold": None,
             "error": None,
         }
+
+    @staticmethod
+    def _serialize_lanes(result: LaneDetectionResult | None) -> list[dict[str, Any]]:
+        if result is None or result.correction is None:
+            return []
+        return [
+            {
+                "id": curve.track_id,
+                "geometry": {
+                    "points": curve.points.tolist(),
+                    "coefficients": list(curve.coefficients),
+                },
+                "confidence": round(curve.confidence, 4),
+                "age": curve.age,
+                "matched_frames": curve.matched_frames,
+                "missed_frames": curve.missed_frames,
+                "color": curve.color,
+                "color_confidence": (
+                    round(curve.color_confidence, 4)
+                    if curve.color_confidence is not None
+                    else None
+                ),
+                "type": curve.lane_type,
+                "type_confidence": (
+                    round(curve.type_confidence, 4)
+                    if curve.type_confidence is not None
+                    else None
+                ),
+            }
+            for curve in result.correction.curves
+        ]
